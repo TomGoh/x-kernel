@@ -67,7 +67,13 @@ pub fn new_user_task(name: &str, mut uctx: UserContext, set_child_tid: usize) ->
                     ReturnReason::Interrupt => {}
                     #[allow(unused_labels)]
                     ReturnReason::Exception(exc_info) => 'exc: {
-                        // TODO: detailed handling
+                        // Log the raw exception info for debugging
+                        warn!(
+                            "User exception: kind={:?}, ESR=0x{:x}, FAR=0x{:x}",
+                            exc_info.kind(),
+                            exc_info.esr.get(),
+                            exc_info.far,
+                        );
                         let signo = match exc_info.kind() {
                             ExceptionKind::Misaligned => {
                                 #[cfg(target_arch = "loongarch64")]

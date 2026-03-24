@@ -42,10 +42,13 @@ core::arch::global_asm!(
 );
 
 #[inline(always)]
-/// Returns true if the ISS indicates a translation or permission fault.
+/// Returns true if the ISS indicates a translation, access flag, or permission fault.
 pub(super) fn check_page_fault(iss: u64) -> bool {
-    // Only dispatch_irq Translation fault and Permission fault
-    matches!(iss & 0b111100, 0b0100 | 0b1100)
+    // DFSC (Data Fault Status Code) in ISS[5:0]:
+    //   0b0001xx (0b0100) = Translation fault (level 0-3)
+    //   0b0010xx (0b1000) = Access flag fault (level 0-3)
+    //   0b0011xx (0b1100) = Permission fault (level 0-3)
+    matches!(iss & 0b111100, 0b0100 | 0b1000 | 0b1100)
 }
 
 /// Dispatches a page fault and panics if unhandled.
