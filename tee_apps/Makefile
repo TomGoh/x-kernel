@@ -22,6 +22,12 @@ APP_BINS := $(foreach name,$(APP_NAMES),$(TARGET_DIR)/$(TARGET)/release/$(name))
 COPY_ARGS := --copy $(TARGET_DIR)/$(TARGET)/release/$(SH_APP):/bin/$(SH_APP) \
 $(foreach name,$(TEE_APP_NAMES),--copy $(TARGET_DIR)/$(TARGET)/release/$(name):/tee/$(name))
 
+# Include TEE-side keys file if it exists (keys never leave the rootfs/TEE)
+TEE_KEYS := $(abspath secret_proxy_ta/keys.json)
+ifneq ($(wildcard $(TEE_KEYS)),)
+  COPY_ARGS += --copy $(TEE_KEYS):/tee/keys.json
+endif
+
 TARGET_UPPER := $(shell echo $(TARGET) | tr a-z- A-Z_)
 LINKER_ENV := CARGO_TARGET_$(TARGET_UPPER)_LINKER
 CARGO_ENV := RUSTFLAGS= CC=$(LINKER) $(LINKER_ENV)=$(LINKER)
