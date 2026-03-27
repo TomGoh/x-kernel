@@ -10,6 +10,8 @@ mod tls_diag;
 mod tls_proxy;
 mod vsock;
 mod whitelist;
+#[allow(dead_code)]
+mod tee_persistence;
 
 use framing::{read_message, write_message};
 use key_store::KeyStore;
@@ -22,8 +24,23 @@ const VSOCK_PORT: u32 = 5000;
 fn main() {
     println!("SecretProxyTA: starting (Phase 3)");
 
-    // Initialize with file-based persistence
-    let key_persistence = Box::new(key_store::FilePersistence::from_env_or_default());
+    // Initialize persistence backend:
+    //   direct-http → FilePersistence (host testing, no TEE kernel available)
+    //   tee (without direct-http) → TeePersistence (real TEE environment)
+    //   neither → FilePersistence (fallback)
+    #[cfg(feature = "direct-http")]
+    let key_persistence: Box<dyn key_store::Persistence> = {
+        Box::new(key_store::FilePersistence::from_env_or_default())
+    };
+    #[cfg(all(feature = "tee", not(feature = "direct-http")))]
+    let key_persistence: Box<dyn key_store::Persistence> = {
+        println!("SecretProxyTA: using TEE Trusted Storage for key persistence");
+        Box::new(tee_persistence::TeePersistence::new())
+    };
+    #[cfg(not(any(feature = "tee", feature = "direct-http")))]
+    let key_persistence: Box<dyn key_store::Persistence> = {
+        Box::new(key_store::FilePersistence::from_env_or_default())
+    };
     let mut key_store = KeyStore::with_persistence(key_persistence);
 
     // Load pre-provisioned keys from TEE-side file (if exists).
