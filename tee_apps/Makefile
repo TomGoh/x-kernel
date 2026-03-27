@@ -18,9 +18,17 @@ APP_NAMES := $(foreach app,$(APP_DIRS),$(shell sed -n 's/^name *= *"\(.*\)"/\1/p
 SH_APP := sh
 TEE_APP_NAMES := $(filter-out $(SH_APP),$(APP_NAMES))
 TEE_INIT_APPS := $(shell printf '/tee/%s,' $(TEE_APP_NAMES) | sed 's/,$$//')
+TEE_SELFTEST ?= 0
+SELFTEST_BIN := teec_proxy_echo_utee_ta_test_client
+ifeq ($(TEE_SELFTEST),1)
+TEE_INIT_APPS := $(TEE_INIT_APPS),/tee/teec_proxy_echo_utee_ta_test_client
+endif
 APP_BINS := $(foreach name,$(APP_NAMES),$(TARGET_DIR)/$(TARGET)/release/$(name))
 COPY_ARGS := --copy $(TARGET_DIR)/$(TARGET)/release/$(SH_APP):/bin/$(SH_APP) \
 $(foreach name,$(TEE_APP_NAMES),--copy $(TARGET_DIR)/$(TARGET)/release/$(name):/tee/$(name))
+ifeq ($(TEE_SELFTEST),1)
+COPY_ARGS += --copy $(TARGET_DIR)/$(TARGET)/release/$(SELFTEST_BIN):/tee/$(SELFTEST_BIN)
+endif
 
 # Include TEE-side keys file if it exists (keys never leave the rootfs/TEE)
 TEE_KEYS := $(abspath secret_proxy_ta/keys.json)
@@ -53,6 +61,13 @@ tee_apps:
 			exit 1; \
 		fi; \
 	done; \
+	if [ "$(TEE_SELFTEST)" = "1" ]; then \
+		selftest_bin="$(TARGET_DIR)/$(TARGET)/release/$(SELFTEST_BIN)"; \
+		if [ ! -f "$$selftest_bin" ]; then \
+			echo "missing binary $$selftest_bin"; \
+			exit 1; \
+		fi; \
+	fi; \
 	echo "==> Creating $(DISK_IMG)"; \
 	cd $(ROOT_DIR) && env -u CARGO_BUILD_TARGET RUSTFLAGS= cargo run -p crate_rootfs --release -- \
 		--image $(DISK_IMG) --size-bytes $(ROOTFS_SIZE) $(COPY_ARGS)

@@ -15,6 +15,8 @@ members = [
     "tee_apps/tee_app1",
     "tee_apps/tee_app2",
     "tee_apps/secret_proxy_ta",
+    "tee_apps/teec_proxy_echo_utee_ta",
+    "tee_apps/teec_cc_bridge",
 ]
 exclude = []
 
