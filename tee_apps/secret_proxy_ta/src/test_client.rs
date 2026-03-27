@@ -13,11 +13,12 @@ fn main() {
     println!("=== SecretProxyTA Test Client (Phase 2) ===\n");
 
     let skip_network = std::env::var("SKIP_NETWORK_TESTS").unwrap_or_default() == "1";
+    let verify_persistence = std::env::var("VERIFY_PERSISTENCE").unwrap_or_default() == "1";
 
     let mut passed = 0u32;
     let mut failed = 0u32;
     let mut skipped = 0u32;
-    let total = 9;
+    let total = if verify_persistence { 10 } else { 11 };
 
     let mut conn = UnixStream::connect(SOCKET_PATH).unwrap_or_else(|e| {
         eprintln!("FATAL: cannot connect to {SOCKET_PATH}: {e}");
@@ -271,6 +272,50 @@ fn main() {
                     Ok(())
                 }
                 other => Err(format!("expected Error 502, got {other:?}")),
+            }
+        });
+    }
+
+    // Test 10/11: Persistence verification (cross-reboot)
+    if verify_persistence {
+        // VERIFY mode — check that slot 42 survived a QEMU restart
+        run_test("Verify persisted key after restart", &mut passed, &mut failed, || {
+            send(&mut conn, &ClientMessage::ListSlots);
+            match recv(&mut conn) {
+                ServerMessage::SlotList { slots } => {
+                    assert!(slots.contains(&42), "slot 42 missing after restart! slots: {slots:?}");
+                    println!("    (slot 42 survived QEMU restart!)");
+                    Ok(())
+                }
+                other => Err(format!("expected SlotList, got {other:?}")),
+            }
+        });
+    } else {
+        // PROVISION mode — plant slot 42 as a persistence marker
+        run_test("Persistence marker (provision slot 42)", &mut passed, &mut failed, || {
+            send(&mut conn, &ClientMessage::ProvisionKey {
+                slot: 42,
+                key: "sk-persistence-test".into(),
+                provider: "persistence-check".into(),
+            });
+            match recv(&mut conn) {
+                ServerMessage::Ok { .. } => {
+                    println!("    (slot 42 provisioned — restart QEMU and run with VERIFY_PERSISTENCE=1)");
+                    Ok(())
+                }
+                other => Err(format!("expected Ok, got {other:?}")),
+            }
+        });
+
+        // Immediately verify it's in the list
+        run_test("Persistence marker listed", &mut passed, &mut failed, || {
+            send(&mut conn, &ClientMessage::ListSlots);
+            match recv(&mut conn) {
+                ServerMessage::SlotList { slots } => {
+                    assert!(slots.contains(&42), "slot 42 not in list: {slots:?}");
+                    Ok(())
+                }
+                other => Err(format!("expected SlotList, got {other:?}")),
             }
         });
     }

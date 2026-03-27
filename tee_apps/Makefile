@@ -31,6 +31,14 @@ endif
 TARGET_UPPER := $(shell echo $(TARGET) | tr a-z- A-Z_)
 LINKER_ENV := CARGO_TARGET_$(TARGET_UPPER)_LINKER
 CARGO_ENV := RUSTFLAGS= CC=$(LINKER) $(LINKER_ENV)=$(LINKER)
+# Extra features for TEE apps (e.g., TEE_FEATURES=tee to enable rust-libutee storage)
+TEE_FEATURES ?=
+ifdef TEE_FEATURES
+  FEATURES_FLAG := --features $(TEE_FEATURES)
+else
+  FEATURES_FLAG :=
+endif
+
 CARGO_BUILD := cargo build --release --target $(TARGET)
 
 .PHONY: tee_apps
@@ -42,7 +50,11 @@ tee_apps:
 			TEE_INIT_APPS="$(TEE_INIT_APPS)" $(CARGO_ENV) \
 				$(CARGO_BUILD) --manifest-path $$app/Cargo.toml; \
 		else \
-			$(CARGO_ENV) $(CARGO_BUILD) --manifest-path $$app/Cargo.toml; \
+			if [ "$$app" = "secret_proxy_ta" ] && [ -n "$(FEATURES_FLAG)" ]; then \
+				$(CARGO_ENV) $(CARGO_BUILD) $(FEATURES_FLAG) --manifest-path $$app/Cargo.toml; \
+			else \
+				$(CARGO_ENV) $(CARGO_BUILD) --manifest-path $$app/Cargo.toml; \
+			fi; \
 		fi; \
 	done
 	@set -e; \

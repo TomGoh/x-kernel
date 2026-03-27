@@ -5,7 +5,7 @@ edition = "2021"
 license = "Apache-2.0"
 
 [features]
-default = []                  # Default: TLS-over-vsock mode (for x-kernel/QEMU)
+default = ["tee"]              # TEE Trusted Storage enabled by default
 direct-http = ["ureq"]        # Host testing: cargo build --features direct-http
 tee = ["rust-libutee"]
 
