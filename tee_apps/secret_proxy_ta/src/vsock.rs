@@ -11,7 +11,6 @@ use std::os::unix::io::RawFd;
 
 const AF_VSOCK: i32 = 40;
 const SOCK_STREAM: i32 = 1;
-pub const VMADDR_CID_ANY: u32 = u32::MAX;
 pub const VMADDR_CID_HOST: u32 = 2;
 
 /// Matches x-kernel's sockaddr_vm at api/kapi/src/socket.rs:218-228
@@ -54,48 +53,6 @@ fn vsock_socket() -> io::Result<RawFd> {
         Err(last_os_error())
     } else {
         Ok(fd)
-    }
-}
-
-// --- VsockListener ---
-
-pub struct VsockListener {
-    fd: RawFd,
-}
-
-impl VsockListener {
-    pub fn bind(port: u32) -> io::Result<Self> {
-        let fd = vsock_socket()?;
-        let addr = SockaddrVm::new(VMADDR_CID_ANY, port);
-
-        let ret = unsafe { libc::bind(fd, addr.as_ptr(), SockaddrVm::len()) };
-        if ret < 0 {
-            unsafe { libc::close(fd) };
-            return Err(last_os_error());
-        }
-
-        let ret = unsafe { libc::listen(fd, 128) };
-        if ret < 0 {
-            unsafe { libc::close(fd) };
-            return Err(last_os_error());
-        }
-
-        Ok(Self { fd })
-    }
-
-    pub fn accept(&self) -> io::Result<VsockStream> {
-        let fd = unsafe { libc::accept(self.fd, std::ptr::null_mut(), std::ptr::null_mut()) };
-        if fd < 0 {
-            Err(last_os_error())
-        } else {
-            Ok(VsockStream { fd })
-        }
-    }
-}
-
-impl Drop for VsockListener {
-    fn drop(&mut self) {
-        unsafe { libc::close(self.fd) };
     }
 }
 
