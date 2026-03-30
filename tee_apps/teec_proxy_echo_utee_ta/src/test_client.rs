@@ -5,7 +5,7 @@ use std::thread;
 use std::time::Duration;
 
 use bincode::{Decode, Encode, config};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 const SOCKET_PATH: &str = "/tmp/5f92ce9f-30c8-4d0f-8d82-3a4f8a1f9182.sock";
 const CMD_PROXY_REQUEST: u32 = 0x0000_0001;
@@ -26,6 +26,13 @@ struct ProxyRequest {
     key_id: u32,
     endpoint_url: String,
     method: HttpMethod,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+struct ProxyResponse {
+    status_code: u16,
     headers: HashMap<String, String>,
     body: Vec<u8>,
 }
@@ -99,7 +106,7 @@ struct Value {
     b: u32,
 }
 
-#[derive(Encode, Decode, Clone, Debug)]
+#[derive(Encode, Decode, Clone, Debug, PartialEq, Eq)]
 enum ParamType {
     None = 0,
     ValueInput = 1,
@@ -136,6 +143,7 @@ fn invoke_with_payload(session_id: u32, payload: Vec<u8>) -> TeeResponse {
     params.0.param_type = ParamType::MemrefInput;
     params.0.raw.data = payload;
     params.1.param_type = ParamType::ValueOutput;
+    params.2.param_type = ParamType::MemrefOutput;
 
     send_req_once(
         TeeRequest::InvokeCommand {
@@ -175,6 +183,14 @@ fn main() {
         TeeResponse::InvokeCommand { params, result } => {
             assert_eq!(result, TEE_SUCCESS);
             assert_eq!(params.1.raw.value.a, BIZ_SUCCESS);
+            assert_eq!(params.1.raw.value.b, 200);
+            assert_eq!(params.2.param_type, ParamType::MemrefOutput);
+            let pr: ProxyResponse = serde_json::from_slice(&params.2.raw.data).unwrap();
+            assert_eq!(pr.status_code, 200);
+            assert_eq!(
+                pr.body.as_slice(),
+                br#"{"ok":true,"message":"demo-from-ta"}"#.as_slice()
+            );
         }
         other => panic!("unexpected invoke success response: {:?}", other),
     }
@@ -184,6 +200,7 @@ fn main() {
         TeeResponse::InvokeCommand { params, result } => {
             assert_eq!(result, TEE_SUCCESS);
             assert_eq!(params.1.raw.value.a, BIZ_ERR_BAD_JSON);
+            assert!(params.2.raw.data.is_empty());
         }
         other => panic!("unexpected bad json response: {:?}", other),
     }
@@ -201,6 +218,7 @@ fn main() {
         TeeResponse::InvokeCommand { params, result } => {
             assert_eq!(result, TEE_SUCCESS);
             assert_eq!(params.1.raw.value.a, BIZ_ERR_EMPTY_BODY);
+            assert!(params.2.raw.data.is_empty());
         }
         other => panic!("unexpected empty body response: {:?}", other),
     }
@@ -218,6 +236,7 @@ fn main() {
         TeeResponse::InvokeCommand { params, result } => {
             assert_eq!(result, TEE_SUCCESS);
             assert_eq!(params.1.raw.value.a, BIZ_ERR_EMPTY_ENDPOINT);
+            assert!(params.2.raw.data.is_empty());
         }
         other => panic!("unexpected empty endpoint response: {:?}", other),
     }
