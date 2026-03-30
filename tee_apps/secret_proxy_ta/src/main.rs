@@ -13,21 +13,140 @@ mod whitelist;
 #[allow(dead_code)]
 mod tee_persistence;
 
-use framing::{read_message, write_message};
 use key_store::KeyStore;
-use protocol::{ClientMessage, ServerMessage};
 use whitelist::Whitelist;
 
-const UNIX_SOCKET_PATH: &str = "/tmp/secret_proxy_ta.sock";
-const VSOCK_PORT: u32 = 5000;
+use bincode::{Decode, Encode, config};
+use std::io::{Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+
+// ---------------------------------------------------------------------------
+// TA identity
+// ---------------------------------------------------------------------------
+
+const TA_UUID: &str = "a3f79c15-72d0-4e3a-b8d1-9f2ca3e81054";
+const SOCKET_PATH: &str = "/tmp/a3f79c15-72d0-4e3a-b8d1-9f2ca3e81054.sock";
+
+// ---------------------------------------------------------------------------
+// GP TEE command IDs (CA uses TEEC_InvokeCommand with these)
+// ---------------------------------------------------------------------------
+
+const CMD_PROXY_REQUEST:   u32 = 0x0001;
+const CMD_PROVISION_KEY:   u32 = 0x0002;
+const CMD_REMOVE_KEY:      u32 = 0x0003;
+const CMD_LIST_SLOTS:      u32 = 0x0004;
+const CMD_ADD_WHITELIST:   u32 = 0x0005;
+
+// ---------------------------------------------------------------------------
+// TEE result / business codes
+// ---------------------------------------------------------------------------
+
+const TEE_SUCCESS:             u32 = 0x0000_0000;
+const TEE_ERROR_NOT_SUPPORTED: u32 = 0xFFFF_000A;
+
+const BIZ_SUCCESS:          u32 = 0x900D;
+const BIZ_ERR_BAD_JSON:     u32 = 0xE001;
+const BIZ_ERR_KEY_NOT_FOUND: u32 = 0xE004;
+const BIZ_ERR_FORBIDDEN:    u32 = 0xE005;
+const BIZ_ERR_TRANSPORT:    u32 = 0xE006;
+const BIZ_ERR_UNKNOWN:      u32 = 0xEEEE;
+
+// ---------------------------------------------------------------------------
+// GP TEE wire types (bincode — mirrors teec_proxy_echo_utee_ta pattern)
+// ---------------------------------------------------------------------------
+
+#[derive(Encode, Decode)]
+enum TeeRequest {
+    OpenSession {
+        uuid: String,
+        connection_method: u32,
+        params: Parameters,
+    },
+    CloseSession {
+        session_id: u32,
+    },
+    InvokeCommand {
+        session_id: u32,
+        cmd_id: u32,
+        params: Parameters,
+    },
+    RequestCancellation {
+        session_id: u32,
+    },
+    Panic {
+        panic_code: u32,
+    },
+}
+
+#[derive(Encode, Decode)]
+enum TeeResponse {
+    OpenSession { session_id: u32, result: u32 },
+    CloseSession { result: u32 },
+    InvokeCommand { params: Parameters, result: u32 },
+    RequestCancellation { result: u32 },
+}
+
+#[derive(Encode, Decode, Clone)]
+struct Parameters(Parameter, Parameter, Parameter, Parameter);
+
+impl Parameters {
+    fn default() -> Self {
+        Self(
+            Parameter::default(),
+            Parameter::default(),
+            Parameter::default(),
+            Parameter::default(),
+        )
+    }
+}
+
+#[derive(Encode, Decode, Clone)]
+struct Parameter {
+    raw: TeeParam,
+    param_type: ParamType,
+}
+
+impl Parameter {
+    fn default() -> Self {
+        Self {
+            raw: TeeParam { data: Vec::new(), value: Value { a: 0, b: 0 } },
+            param_type: ParamType::None,
+        }
+    }
+}
+
+#[derive(Encode, Decode, Clone)]
+struct TeeParam {
+    data: Vec<u8>,
+    value: Value,
+}
+
+#[derive(Encode, Decode, Clone, Copy)]
+struct Value {
+    a: u32,
+    b: u32,
+}
+
+#[derive(Encode, Decode, Clone, Debug, PartialEq, Eq)]
+enum ParamType {
+    None       = 0,
+    ValueInput = 1,
+    ValueOutput = 2,
+    ValueInout  = 3,
+    MemrefInput  = 5,
+    MemrefOutput = 6,
+    MemrefInout  = 7,
+}
+
+// ---------------------------------------------------------------------------
+// Main entry point
+// ---------------------------------------------------------------------------
 
 fn main() {
-    println!("SecretProxyTA: starting (Phase 3)");
+    println!("SecretProxyTA: starting (GP TEE mode)");
+    println!("SecretProxyTA: UUID={TA_UUID}");
 
-    // Initialize persistence backend:
-    //   direct-http → FilePersistence (host testing, no TEE kernel available)
-    //   tee (without direct-http) → TeePersistence (real TEE environment)
-    //   neither → FilePersistence (fallback)
+    // Persistence backend selection (unchanged from prototype)
     #[cfg(feature = "direct-http")]
     let key_persistence: Box<dyn key_store::Persistence> = {
         Box::new(key_store::FilePersistence::from_env_or_default())
@@ -43,143 +162,253 @@ fn main() {
     };
     let mut key_store = KeyStore::with_persistence(key_persistence);
 
-    // Load pre-provisioned keys from TEE-side file (if exists).
-    // Keys are baked into the rootfs at build time — Linux side never sees them.
     load_tee_keys(&mut key_store);
 
     let wl_persistence = Box::new(whitelist::FileWhitelistPersistence::from_env_or_default());
-    let mut whitelist = whitelist::Whitelist::with_persistence(wl_persistence);
+    let mut whitelist = Whitelist::with_persistence(wl_persistence);
 
-    // Select transport: "vsock" for TEE/QEMU, "unix" for host testing
-    let transport = std::env::var("PROXY_TRANSPORT").unwrap_or_else(|_| {
-        // Auto-detect: if /tee/ directory exists, we're inside x-kernel
-        if std::path::Path::new("/tee").exists() {
-            "vsock".into()
-        } else {
-            "unix".into()
-        }
-    });
-
-    match transport.as_str() {
-        "vsock" => run_vsock_server(&mut key_store, &mut whitelist),
-        _ => run_unix_server(&mut key_store, &mut whitelist),
-    }
-}
-
-fn run_unix_server(key_store: &mut KeyStore, whitelist: &mut whitelist::Whitelist) {
-    use std::os::unix::net::UnixListener;
-
-    let _ = std::fs::remove_file(UNIX_SOCKET_PATH);
-    let listener = UnixListener::bind(UNIX_SOCKET_PATH).unwrap_or_else(|e| {
-        eprintln!("SecretProxyTA: failed to bind {UNIX_SOCKET_PATH}: {e}");
+    // Bind Unix socket for teec_cc_bridge → TA communication
+    let _ = std::fs::remove_file(SOCKET_PATH);
+    let listener = UnixListener::bind(SOCKET_PATH).unwrap_or_else(|e| {
+        eprintln!("SecretProxyTA: bind {} failed: {e}", SOCKET_PATH);
         std::process::exit(1);
     });
-    println!("SecretProxyTA: listening on {UNIX_SOCKET_PATH} (unix mode)");
+    println!("SecretProxyTA: listening on {SOCKET_PATH}");
 
     for stream in listener.incoming() {
         match stream {
-            Ok(mut conn) => handle_connection(&mut conn, key_store, whitelist),
+            Ok(mut conn) => {
+                if let Err(e) = handle_connection(&mut conn, &mut key_store, &mut whitelist) {
+                    eprintln!("SecretProxyTA: connection error: {e}");
+                }
+            }
             Err(e) => eprintln!("SecretProxyTA: accept error: {e}"),
         }
     }
 }
 
-fn run_vsock_server(key_store: &mut KeyStore, whitelist: &mut whitelist::Whitelist) {
-    let listener = vsock::VsockListener::bind(VSOCK_PORT).unwrap_or_else(|e| {
-        eprintln!("SecretProxyTA: failed to bind vsock port {VSOCK_PORT}: {e}");
-        std::process::exit(1);
-    });
-    println!("SecretProxyTA: listening on vsock port {VSOCK_PORT}");
+// ---------------------------------------------------------------------------
+// Connection handler: read bincode TeeRequest, dispatch, write TeeResponse
+// ---------------------------------------------------------------------------
 
-    loop {
-        match listener.accept() {
-            Ok(mut conn) => handle_connection(&mut conn, key_store, whitelist),
-            Err(e) => eprintln!("SecretProxyTA: vsock accept error: {e}"),
-        }
-    }
-}
-
-fn handle_connection<S: std::io::Read + std::io::Write>(
-    conn: &mut S,
+fn handle_connection(
+    conn: &mut UnixStream,
     key_store: &mut KeyStore,
-    whitelist: &mut whitelist::Whitelist,
-) {
-    loop {
-        let msg: ClientMessage = match read_message(conn) {
-            Ok(m) => m,
-            Err(e) => {
-                if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                    break;
-                }
-                eprintln!("SecretProxyTA: read error: {e}");
-                break;
-            }
-        };
-
-        println!(
-            "SecretProxyTA: received {:?}",
-            match &msg {
-                ClientMessage::Proxy(r) => format!("Proxy({})", r.endpoint_url),
-                ClientMessage::ProvisionKey { slot, .. } => format!("ProvisionKey(slot={slot})"),
-                ClientMessage::RemoveKey { slot } => format!("RemoveKey(slot={slot})"),
-                ClientMessage::ListSlots => "ListSlots".into(),
-                ClientMessage::AddWhitelistEntry { pattern } =>
-                    format!("AddWhitelistEntry({pattern})"),
-            }
-        );
-
-        let response = dispatch(msg, key_store, whitelist);
-
-        if let Err(e) = write_message(conn, &response) {
-            eprintln!("SecretProxyTA: write error: {e}");
-            break;
-        }
-    }
+    whitelist: &mut Whitelist,
+) -> std::io::Result<()> {
+    let req = read_request(conn)?;
+    let resp = dispatch(req, key_store, whitelist);
+    let out = bincode::encode_to_vec(resp, config::standard())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    conn.write_all(&out)?;
+    conn.flush()?;
+    Ok(())
 }
+
+fn read_request(conn: &mut UnixStream) -> std::io::Result<TeeRequest> {
+    let mut len_buf = [0u8; 4];
+    conn.read_exact(&mut len_buf)?;
+    let len = u32::from_ne_bytes(len_buf) as usize;
+    let mut payload = vec![0u8; len];
+    conn.read_exact(&mut payload)?;
+    bincode::decode_from_slice::<TeeRequest, _>(&payload, config::standard())
+        .map(|(msg, _)| msg)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
+}
+
+// ---------------------------------------------------------------------------
+// GP TEE command dispatch
+// ---------------------------------------------------------------------------
 
 fn dispatch(
-    msg: ClientMessage,
+    req: TeeRequest,
     key_store: &mut KeyStore,
-    whitelist: &mut whitelist::Whitelist,
-) -> ServerMessage {
-    match msg {
-        ClientMessage::Proxy(req) => proxy::handle_proxy(req, key_store, whitelist),
-
-        ClientMessage::ProvisionKey {
-            slot,
-            key,
-            provider,
-        } => {
-            key_store.provision(slot, key, provider);
-            ServerMessage::Ok {
-                message: format!("key provisioned in slot {slot}"),
-            }
+    whitelist: &mut Whitelist,
+) -> TeeResponse {
+    match req {
+        TeeRequest::OpenSession { uuid, .. } => {
+            println!("SecretProxyTA: OpenSession uuid={uuid}");
+            TeeResponse::OpenSession { session_id: 1, result: TEE_SUCCESS }
         }
 
-        ClientMessage::RemoveKey { slot } => {
-            if key_store.remove(slot) {
-                ServerMessage::Ok {
-                    message: format!("slot {slot} removed"),
-                }
-            } else {
-                ServerMessage::Error {
-                    code: 404,
-                    message: format!("slot {slot} not found"),
-                }
-            }
+        TeeRequest::CloseSession { session_id } => {
+            println!("SecretProxyTA: CloseSession session_id={session_id}");
+            TeeResponse::CloseSession { result: TEE_SUCCESS }
         }
 
-        ClientMessage::ListSlots => ServerMessage::SlotList {
-            slots: key_store.list_slots(),
-        },
+        TeeRequest::RequestCancellation { session_id } => {
+            println!("SecretProxyTA: RequestCancellation session_id={session_id}");
+            TeeResponse::RequestCancellation { result: TEE_SUCCESS }
+        }
 
-        ClientMessage::AddWhitelistEntry { pattern } => {
-            whitelist.add_entry(pattern.clone());
-            ServerMessage::Ok {
-                message: format!("whitelist entry added: {pattern}"),
+        TeeRequest::Panic { panic_code } => {
+            eprintln!("SecretProxyTA: Panic request code={panic_code}");
+            TeeResponse::CloseSession { result: TEE_ERROR_NOT_SUPPORTED }
+        }
+
+        TeeRequest::InvokeCommand { cmd_id, params, .. } => {
+            println!("SecretProxyTA: InvokeCommand cmd_id=0x{cmd_id:04x}");
+            match cmd_id {
+                CMD_PROXY_REQUEST  => invoke_proxy(params, key_store, whitelist),
+                CMD_PROVISION_KEY  => invoke_provision_key(params, key_store),
+                CMD_REMOVE_KEY     => invoke_remove_key(params, key_store),
+                CMD_LIST_SLOTS     => invoke_list_slots(key_store),
+                CMD_ADD_WHITELIST  => invoke_add_whitelist(params, whitelist),
+                _ => TeeResponse::InvokeCommand {
+                    params: Parameters::default(),
+                    result: TEE_ERROR_NOT_SUPPORTED,
+                },
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// CMD_PROXY_REQUEST (0x0001)
+//   params[0] MemrefInput  — JSON ProxyRequest
+//   params[1] ValueOutput  — {a: biz_code, b: http_status_or_error_code}
+//   params[2] MemrefOutput — JSON ProxyResponse (only on BIZ_SUCCESS)
+// ---------------------------------------------------------------------------
+
+fn invoke_proxy(
+    params: Parameters,
+    key_store: &mut KeyStore,
+    whitelist: &mut Whitelist,
+) -> TeeResponse {
+    use protocol::ProxyRequest;
+
+    let payload = &params.0.raw.data;
+    let req: ProxyRequest = match serde_json::from_slice(payload) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("SecretProxyTA: CMD_PROXY_REQUEST bad JSON: {e}");
+            return make_value_response(BIZ_ERR_BAD_JSON, 0);
+        }
+    };
+
+    println!("SecretProxyTA: Proxy → {}", req.endpoint_url);
+
+    match proxy::handle_proxy(req, key_store, whitelist) {
+        protocol::ServerMessage::ProxyResponse(resp) => {
+            let status = resp.status;
+            let json = serde_json::to_vec(&resp).unwrap_or_default();
+            let mut out = Parameters::default();
+            out.1.param_type = ParamType::ValueOutput;
+            out.1.raw.value = Value { a: BIZ_SUCCESS, b: u32::from(status) };
+            out.2.param_type = ParamType::MemrefOutput;
+            out.2.raw.data = json;
+            TeeResponse::InvokeCommand { params: out, result: TEE_SUCCESS }
+        }
+        protocol::ServerMessage::Error { code, message } => {
+            eprintln!("SecretProxyTA: proxy error code={code}: {message}");
+            let biz = match code {
+                403 => BIZ_ERR_FORBIDDEN,
+                404 => BIZ_ERR_KEY_NOT_FOUND,
+                502 => BIZ_ERR_TRANSPORT,
+                _   => BIZ_ERR_UNKNOWN,
+            };
+            make_value_response(biz, code)
+        }
+        _ => make_value_response(BIZ_ERR_UNKNOWN, 0),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CMD_PROVISION_KEY (0x0002)
+//   params[0] MemrefInput  — JSON {slot: u32, key: String, provider: String}
+//   params[1] ValueOutput  — {a: biz_code, b: 0}
+// ---------------------------------------------------------------------------
+
+#[derive(serde::Deserialize)]
+struct ProvisionKeyRequest {
+    slot: u32,
+    key: String,
+    provider: String,
+}
+
+fn invoke_provision_key(params: Parameters, key_store: &mut KeyStore) -> TeeResponse {
+    let payload = &params.0.raw.data;
+    let req: ProvisionKeyRequest = match serde_json::from_slice(payload) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("SecretProxyTA: CMD_PROVISION_KEY bad JSON: {e}");
+            return make_value_response(BIZ_ERR_BAD_JSON, 0);
+        }
+    };
+    key_store.provision(req.slot, req.key, req.provider);
+    println!("SecretProxyTA: provisioned key in slot {}", req.slot);
+    make_value_response(BIZ_SUCCESS, 0)
+}
+
+// ---------------------------------------------------------------------------
+// CMD_REMOVE_KEY (0x0003)
+//   params[0] ValueInput   — {a: slot_id, b: 0}
+//   params[1] ValueOutput  — {a: biz_code, b: 0}
+// ---------------------------------------------------------------------------
+
+fn invoke_remove_key(params: Parameters, key_store: &mut KeyStore) -> TeeResponse {
+    let slot = params.0.raw.value.a;
+    if key_store.remove(slot) {
+        println!("SecretProxyTA: removed key from slot {slot}");
+        make_value_response(BIZ_SUCCESS, 0)
+    } else {
+        eprintln!("SecretProxyTA: slot {slot} not found");
+        make_value_response(BIZ_ERR_KEY_NOT_FOUND, slot)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CMD_LIST_SLOTS (0x0004)
+//   params[0] MemrefOutput — JSON Vec<u32> of occupied slot IDs
+//   params[1] ValueOutput  — {a: BIZ_SUCCESS, b: slot_count}
+// ---------------------------------------------------------------------------
+
+fn invoke_list_slots(key_store: &KeyStore) -> TeeResponse {
+    let slots = key_store.list_slots();
+    let count = slots.len() as u32;
+    let json = serde_json::to_vec(&slots).unwrap_or_default();
+    let mut out = Parameters::default();
+    out.0.param_type = ParamType::MemrefOutput;
+    out.0.raw.data = json;
+    out.1.param_type = ParamType::ValueOutput;
+    out.1.raw.value = Value { a: BIZ_SUCCESS, b: count };
+    TeeResponse::InvokeCommand { params: out, result: TEE_SUCCESS }
+}
+
+// ---------------------------------------------------------------------------
+// CMD_ADD_WHITELIST (0x0005)
+//   params[0] MemrefInput  — JSON {pattern: String}
+//   params[1] ValueOutput  — {a: biz_code, b: 0}
+// ---------------------------------------------------------------------------
+
+#[derive(serde::Deserialize)]
+struct AddWhitelistRequest {
+    pattern: String,
+}
+
+fn invoke_add_whitelist(params: Parameters, whitelist: &mut Whitelist) -> TeeResponse {
+    let payload = &params.0.raw.data;
+    let req: AddWhitelistRequest = match serde_json::from_slice(payload) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("SecretProxyTA: CMD_ADD_WHITELIST bad JSON: {e}");
+            return make_value_response(BIZ_ERR_BAD_JSON, 0);
+        }
+    };
+    whitelist.add_entry(req.pattern.clone());
+    println!("SecretProxyTA: added whitelist entry: {}", req.pattern);
+    make_value_response(BIZ_SUCCESS, 0)
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn make_value_response(biz_code: u32, detail: u32) -> TeeResponse {
+    let mut out = Parameters::default();
+    out.1.param_type = ParamType::ValueOutput;
+    out.1.raw.value = Value { a: biz_code, b: detail };
+    TeeResponse::InvokeCommand { params: out, result: TEE_SUCCESS }
 }
 
 /// Load pre-provisioned keys from a JSON file on the TEE-side filesystem.
@@ -196,20 +425,21 @@ fn load_tee_keys(key_store: &mut KeyStore) {
 
     let content = match std::fs::read_to_string(TEE_KEYS_PATH) {
         Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return, // No pre-provisioned keys
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
         Err(e) => {
             eprintln!("SecretProxyTA: failed to read {TEE_KEYS_PATH}: {e}");
             return;
         }
     };
 
-    let keys: std::collections::HashMap<u32, key_store::KeySlot> = match serde_json::from_str(&content) {
-        Ok(k) => k,
-        Err(e) => {
-            eprintln!("SecretProxyTA: failed to parse {TEE_KEYS_PATH}: {e}");
-            return;
-        }
-    };
+    let keys: std::collections::HashMap<u32, key_store::KeySlot> =
+        match serde_json::from_str(&content) {
+            Ok(k) => k,
+            Err(e) => {
+                eprintln!("SecretProxyTA: failed to parse {TEE_KEYS_PATH}: {e}");
+                return;
+            }
+        };
 
     for (slot, key_slot) in &keys {
         key_store.provision(*slot, key_slot.key.clone(), key_slot.provider.clone());
