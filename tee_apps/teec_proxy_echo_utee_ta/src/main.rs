@@ -4,7 +4,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 
 use bincode::{Decode, Encode, config};
 use rust_utee::trace_println;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 const TA_UUID: &str = "5f92ce9f-30c8-4d0f-8d82-3a4f8a1f9182";
 const SOCKET_PATH: &str = "/tmp/5f92ce9f-30c8-4d0f-8d82-3a4f8a1f9182.sock";
@@ -33,6 +33,36 @@ struct ProxyRequest {
     method: HttpMethod,
     headers: HashMap<String, String>,
     body: Vec<u8>,
+}
+
+/// 回传给 CA 的响应体（JSON 置于 `param2`）；不含 `request_id`。
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct ProxyResponse {
+    status_code: u16,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+/// 固定演示数据，供端到端验证 `param2` 通路。
+fn demo_proxy_response() -> ProxyResponse {
+    ProxyResponse {
+        status_code: 200,
+        headers: HashMap::from([
+            ("Content-Type".to_string(), "application/json".to_string()),
+            ("X-Demo-TA".to_string(), "teec_proxy_echo_utee_ta".to_string()),
+        ]),
+        body: br#"{"ok":true,"message":"demo-from-ta"}"#.to_vec(),
+    }
+}
+
+/// 预留：真实业务（密钥、HTTPS、上游请求等）在此实现；当前返回演示响应。
+fn handle_proxy_request(_req: &ProxyRequest) -> ProxyResponse {
+    demo_proxy_response()
+}
+
+/// 编排入口：解析后的 `ProxyRequest` → `ProxyResponse`。
+fn process_proxy_request(req: ProxyRequest) -> ProxyResponse {
+    handle_proxy_request(&req)
 }
 
 #[derive(Encode, Decode)]
@@ -110,7 +140,7 @@ struct Value {
     b: u32,
 }
 
-#[derive(Encode, Decode, Clone)]
+#[derive(Encode, Decode, Clone, Debug, PartialEq, Eq)]
 enum ParamType {
     None = 0,
     ValueInput = 1,
@@ -214,11 +244,24 @@ fn dispatch(req: TeeRequest) -> TeeResponse {
                     println!("body_len: {}", req.body.len());
 
                     let mut out = Parameters::default();
-                    out.1.param_type = ParamType::ValueOutput;
-                    out.1.raw.value = Value {
-                        a: biz_code,
-                        b: req.body.len() as u32,
-                    };
+                    if biz_code == BIZ_SUCCESS {
+                        let proxy_resp = process_proxy_request(req);
+                        let status = proxy_resp.status_code;
+                        let json = serde_json::to_vec(&proxy_resp).unwrap_or_default();
+                        out.1.param_type = ParamType::ValueOutput;
+                        out.1.raw.value = Value {
+                            a: biz_code,
+                            b: u32::from(status),
+                        };
+                        out.2.param_type = ParamType::MemrefOutput;
+                        out.2.raw.data = json;
+                    } else {
+                        out.1.param_type = ParamType::ValueOutput;
+                        out.1.raw.value = Value {
+                            a: biz_code,
+                            b: 0,
+                        };
+                    }
                     TeeResponse::InvokeCommand {
                         params: out,
                         result: TEE_SUCCESS,
@@ -267,6 +310,7 @@ mod tests {
         params.0.param_type = ParamType::MemrefInput;
         params.0.raw.data = payload;
         params.1.param_type = ParamType::ValueOutput;
+        params.2.param_type = ParamType::MemrefOutput;
         dispatch(TeeRequest::InvokeCommand {
             session_id: 1,
             cmd_id: CMD_PROXY_REQUEST,
@@ -284,10 +328,16 @@ mod tests {
             body: b"{}".to_vec(),
         };
         let payload = serde_json::to_vec(&req).unwrap();
+        let expected = demo_proxy_response();
         match invoke_with_payload(payload) {
             TeeResponse::InvokeCommand { params, result } => {
                 assert_eq!(result, TEE_SUCCESS);
                 assert_eq!(params.1.raw.value.a, BIZ_SUCCESS);
+                assert_eq!(params.1.raw.value.b, u32::from(expected.status_code));
+                assert_eq!(params.2.param_type, ParamType::MemrefOutput);
+                let got: ProxyResponse =
+                    serde_json::from_slice(&params.2.raw.data).expect("param2 JSON");
+                assert_eq!(got, expected);
             }
             _ => panic!("unexpected response"),
         }
@@ -299,6 +349,7 @@ mod tests {
             TeeResponse::InvokeCommand { params, result } => {
                 assert_eq!(result, TEE_SUCCESS);
                 assert_eq!(params.1.raw.value.a, BIZ_ERR_BAD_JSON);
+                assert!(params.2.raw.data.is_empty());
             }
             _ => panic!("unexpected response"),
         }
@@ -318,6 +369,7 @@ mod tests {
             TeeResponse::InvokeCommand { params, result } => {
                 assert_eq!(result, TEE_SUCCESS);
                 assert_eq!(params.1.raw.value.a, BIZ_ERR_EMPTY_BODY);
+                assert!(params.2.raw.data.is_empty());
             }
             _ => panic!("unexpected response"),
         }
@@ -337,6 +389,7 @@ mod tests {
             TeeResponse::InvokeCommand { params, result } => {
                 assert_eq!(result, TEE_SUCCESS);
                 assert_eq!(params.1.raw.value.a, BIZ_ERR_EMPTY_ENDPOINT);
+                assert!(params.2.raw.data.is_empty());
             }
             _ => panic!("unexpected response"),
         }
