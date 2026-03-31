@@ -63,6 +63,7 @@ pub struct RelaySession {
     headers_returned: bool,
 }
 
+/// Convert an [`HttpMethod`] enum variant to its HTTP/1.1 string representation.
 fn method_str(m: &HttpMethod) -> &'static str {
     match m {
         HttpMethod::Get => "GET",
@@ -74,11 +75,29 @@ fn method_str(m: &HttpMethod) -> &'static str {
 }
 
 impl RelaySession {
-    /// Create a new relay session.
+    /// Create a new relay session for the given HTTP request.
     ///
-    /// Returns `(session, target_host_port, initial_tls_bytes)`.
-    /// The initial TLS bytes contain the ClientHello and must be sent to the
-    /// target server by the CA.
+    /// # Logic
+    /// 1. Parse the URL to extract host, port, and path.
+    /// 2. Configure a rustls `ClientConnection` with Mozilla root certificates
+    ///    (via `webpki-roots`), no client auth.
+    /// 3. Build the raw HTTP/1.1 request bytes (via [`build_http_request`]).
+    ///    These will be sent after the TLS handshake completes.
+    /// 4. Call `write_tls()` to extract the initial TLS record (ClientHello).
+    ///
+    /// # Arguments
+    /// * `method` - HTTP method (Get, Post, Put, Delete, Patch)
+    /// * `url` - target HTTPS URL (e.g. "https://api.minimax.chat/v1/chat")
+    /// * `headers` - HTTP headers (Authorization already injected by caller)
+    /// * `body` - request body bytes
+    ///
+    /// # Returns
+    /// `Ok((session, target, initial_tls))` where:
+    /// - `session`: the `RelaySession` to use with [`process_relay`]
+    /// - `target`: "host:port" string for the CA to TCP connect to
+    /// - `initial_tls`: ClientHello bytes (~300-1500 bytes) for the CA to send
+    ///
+    /// `Err((code, message))` on failure (invalid server name, rustls init error).
     pub fn new(
         method: &HttpMethod,
         url: &str,
@@ -130,8 +149,38 @@ impl RelaySession {
 
     /// Process one relay round-trip.
     ///
-    /// `server_data` is ciphertext received from the TCP server by the CA.
-    /// An empty slice signals that the server has closed the connection (EOF).
+    /// Called once per `CMD_RELAY_DATA` TEEC invocation.  Feeds ciphertext
+    /// from the server into rustls, advances the TLS state machine, and
+    /// returns the appropriate result.
+    ///
+    /// # Steps (executed in order)
+    /// 1. Feed `server_data` ciphertext into `tls_conn.read_tls()`.
+    /// 2. Call `process_new_packets()` to decrypt buffered TLS records.
+    /// 3. If TLS handshake just completed and HTTP request not yet sent,
+    ///    write the prepared HTTP request via `tls_conn.writer()`.
+    /// 4. Read any available decrypted plaintext from `tls_conn.reader()`
+    ///    into a local `plaintext_chunk` buffer.
+    /// 5. If headers not yet parsed, feed plaintext to `accumulate_response()`
+    ///    which detects Content-Type/Content-Length/Transfer-Encoding.
+    /// 6. Extract outgoing TLS bytes via `write_tls()` (handshake finish,
+    ///    encrypted HTTP request, close_notify, etc.).
+    /// 7. **Streaming path** (if `Content-Type: text/event-stream` detected):
+    ///    return decrypted plaintext immediately as `Streaming`.  First call
+    ///    includes HTTP headers; subsequent calls return only body chunks.
+    ///    On EOF: return `Done` with empty ProxyResponse.
+    /// 8. **Non-streaming path**: accumulate body bytes and check completeness
+    ///    (Content-Length matched, chunked terminator, or EOF).  When complete,
+    ///    parse full response via `parse_http_response()` and return `Done`.
+    ///
+    /// # Arguments
+    /// * `server_data` - ciphertext bytes from the TCP server.  An empty
+    ///   slice (`&[]`) signals that the server has closed the connection (EOF).
+    ///
+    /// # Returns
+    /// - `Continue { tls_bytes_to_send }` — send these bytes to the server
+    /// - `Streaming { plaintext, tls_bytes_to_send }` — decrypted SSE data
+    /// - `Done { response, tls_bytes_to_send }` — complete response
+    /// - `Error { code, message }` — unrecoverable TLS/HTTP error
     pub fn process_relay(&mut self, server_data: &[u8]) -> RelayResult {
         let is_eof = server_data.is_empty();
 
@@ -272,7 +321,18 @@ impl RelaySession {
         }
     }
 
-    /// Accumulate raw HTTP response bytes (headers + body).
+    /// Accumulate raw HTTP response bytes and parse headers when complete.
+    ///
+    /// Appends `data` to `response_buf`.  When the `\r\n\r\n` header boundary
+    /// is found, scans headers to extract:
+    /// - `Content-Length` → `self.content_length` (for non-streaming completeness)
+    /// - `Transfer-Encoding: chunked` → `self.is_chunked`
+    /// - `Content-Type: text/event-stream` → `self.is_streaming` (enables SSE mode)
+    ///
+    /// After headers are parsed, subsequent calls only increment `body_bytes_received`.
+    ///
+    /// # Arguments
+    /// * `data` - newly decrypted HTTP response bytes
     fn accumulate_response(&mut self, data: &[u8]) {
         self.response_buf.extend_from_slice(data);
 
@@ -319,6 +379,17 @@ impl RelaySession {
     }
 
     /// Check whether the full HTTP response has been received.
+    ///
+    /// Three completion strategies:
+    /// 1. `Content-Length` present → complete when `body_bytes_received >= cl`
+    /// 2. `Transfer-Encoding: chunked` → complete when `0\r\n\r\n` terminator found
+    /// 3. Neither → complete only when server closes connection (EOF)
+    ///
+    /// # Arguments
+    /// * `is_eof` - true if the CA sent an empty slice (TCP connection closed)
+    ///
+    /// # Returns
+    /// `true` if the response is fully received and ready to parse.
     fn is_response_complete(&self, is_eof: bool) -> bool {
         if !self.headers_complete {
             return false;

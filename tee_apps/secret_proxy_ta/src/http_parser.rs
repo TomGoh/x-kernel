@@ -1,7 +1,34 @@
+//! HTTP/1.1 response parsing utilities.
+//!
+//! Parses raw HTTP response bytes (headers + body) into a [`ProxyResponse`]
+//! struct.  Used by the TEEC relay (non-streaming path) and the legacy
+//! vsock-forwarder path to convert decrypted response bytes into a
+//! structured format for return to the CA.
+
 use std::collections::HashMap;
 
 use crate::protocol::ProxyResponse;
 
+/// Parse a raw HTTP/1.1 response into a [`ProxyResponse`].
+///
+/// # Logic
+/// 1. Scan for the `\r\n\r\n` header/body boundary.
+/// 2. Parse the status line (e.g. "HTTP/1.1 200 OK") to extract the status code.
+/// 3. Parse each header line into a key-value pair.  Keys are lowercased
+///    for case-insensitive lookup (e.g. "Content-Type" → "content-type").
+/// 4. Everything after the `\r\n\r\n` boundary is the response body.
+///
+/// # Arguments
+/// * `raw` - complete HTTP response bytes (headers + body)
+///
+/// # Returns
+/// `Ok(ProxyResponse)` with status, headers (lowercase keys), and body bytes.
+/// `Err(String)` if the response is malformed (no boundary, invalid status line).
+///
+/// # Note
+/// This function expects the FULL response (not chunked-decoded).  For
+/// `Transfer-Encoding: chunked` responses, the caller must either accumulate
+/// all chunks first or use the streaming path (which bypasses this parser).
 pub fn parse_http_response(raw: &[u8]) -> Result<ProxyResponse, String> {
     // Find header/body boundary
     let boundary = find_header_boundary(raw)
@@ -40,10 +67,14 @@ pub fn parse_http_response(raw: &[u8]) -> Result<ProxyResponse, String> {
     })
 }
 
+/// Find the position of the `\r\n\r\n` boundary between headers and body.
+/// Returns the byte offset of the first `\r` in the sequence, or None.
 fn find_header_boundary(data: &[u8]) -> Option<usize> {
     data.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
+/// Extract the HTTP status code from a status line like "HTTP/1.1 200 OK".
+/// Returns the numeric status code (e.g. 200, 401, 502).
 fn parse_status_line(line: &str) -> Result<u16, String> {
     // "HTTP/1.1 200 OK" or "HTTP/1.0 404 Not Found"
     let parts: Vec<&str> = line.splitn(3, ' ').collect();

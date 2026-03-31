@@ -1,3 +1,17 @@
+//! SecretProxyTA — Trusted Application for secure LLM API key proxying.
+//!
+//! Runs inside a pKVM-protected x-kernel VM.  Receives GP TEE commands from
+//! the CA via teec_cc_bridge, manages API keys in TEE Trusted Storage, and
+//! drives TLS encryption/decryption via rustls for HTTPS relay.
+//!
+//! Communication chain:
+//!   CA (host) → TEEC → virga TLS → teec_cc_bridge → Unix socket → this TA
+//!
+//! Supported modes (compile-time feature flags):
+//!   - default:          TEEC relay (relay.rs) — no tls_forwarder needed
+//!   - vsock-forwarder:  Legacy vsock:5001 → standalone tls_forwarder
+//!   - direct-http:      Host testing with ureq (no TEE)
+
 mod framing;
 mod http_builder;
 mod http_parser;
@@ -204,10 +218,23 @@ fn main() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Connection handler: read bincode TeeRequest, dispatch, write TeeResponse
-// ---------------------------------------------------------------------------
-
+/// Handle a single bridge connection (relay mode).
+///
+/// Each Unix socket connection from `teec_cc_bridge` carries exactly one
+/// TeeRequest/TeeResponse pair.  This function:
+/// 1. Reads a length-prefixed bincode `TeeRequest` via [`read_request`]
+/// 2. Dispatches to the appropriate command handler via [`dispatch`]
+/// 3. Encodes the `TeeResponse` with bincode and writes it back
+///
+/// # Arguments
+/// * `conn` - Unix socket stream from teec_cc_bridge
+/// * `key_store` - mutable reference to the API key store
+/// * `whitelist` - mutable reference to the URL whitelist
+/// * `active_relay` - mutable reference to the current relay session state
+///   (persists across multiple InvokeCommand calls within the same TEEC session)
+///
+/// # Returns
+/// `Ok(())` on success, or `io::Error` on socket/encoding failure.
 #[cfg(not(any(feature = "direct-http", feature = "vsock-forwarder")))]
 fn handle_connection(
     conn: &mut UnixStream,
@@ -224,6 +251,9 @@ fn handle_connection(
     Ok(())
 }
 
+/// Handle a single bridge connection (legacy vsock-forwarder / direct-http mode).
+/// Same as the relay-mode version but without `active_relay` state since
+/// the legacy path executes the full HTTP request in a single InvokeCommand.
 #[cfg(any(feature = "direct-http", feature = "vsock-forwarder"))]
 fn handle_connection(
     conn: &mut UnixStream,
@@ -239,6 +269,16 @@ fn handle_connection(
     Ok(())
 }
 
+/// Read a length-prefixed bincode `TeeRequest` from the Unix socket.
+///
+/// Wire format (matching teec_cc_bridge's output):
+///   `[4 bytes: native-endian u32 length] [N bytes: bincode payload]`
+///
+/// # Arguments
+/// * `conn` - Unix socket stream to read from
+///
+/// # Returns
+/// The decoded `TeeRequest`, or `io::Error` on read/decode failure.
 fn read_request(conn: &mut UnixStream) -> std::io::Result<TeeRequest> {
     let mut len_buf = [0u8; 4];
     conn.read_exact(&mut len_buf)?;
@@ -250,10 +290,29 @@ fn read_request(conn: &mut UnixStream) -> std::io::Result<TeeRequest> {
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
 }
 
-// ---------------------------------------------------------------------------
-// GP TEE command dispatch
-// ---------------------------------------------------------------------------
-
+/// Dispatch a `TeeRequest` to the appropriate handler (relay mode).
+///
+/// Handles the full GP TEE lifecycle:
+/// - `OpenSession`: accepts any UUID, returns session_id=1 (single-session model)
+/// - `CloseSession`: clears any active relay session to prevent state leaks
+/// - `InvokeCommand`: routes to one of 6 command handlers based on `cmd_id`:
+///   - `CMD_PROXY_REQUEST (0x0001)` → [`invoke_proxy_relay`] (starts relay session)
+///   - `CMD_RELAY_DATA (0x0006)` → [`invoke_relay_data`] (relay round-trip)
+///   - `CMD_PROVISION_KEY (0x0002)` → [`invoke_provision_key`]
+///   - `CMD_REMOVE_KEY (0x0003)` → [`invoke_remove_key`]
+///   - `CMD_LIST_SLOTS (0x0004)` → [`invoke_list_slots`]
+///   - `CMD_ADD_WHITELIST (0x0005)` → [`invoke_add_whitelist`]
+/// - `RequestCancellation`: acknowledged but no-op
+/// - `Panic`: returns TEE_ERROR_NOT_SUPPORTED
+///
+/// # Arguments
+/// * `req` - the decoded TeeRequest from the bridge
+/// * `key_store` - mutable API key store
+/// * `whitelist` - mutable URL whitelist
+/// * `active_relay` - mutable relay session state (None if no active session)
+///
+/// # Returns
+/// A `TeeResponse` to send back through the bridge to the CA.
 #[cfg(not(any(feature = "direct-http", feature = "vsock-forwarder")))]
 fn dispatch(
     req: TeeRequest,
@@ -345,18 +404,33 @@ fn dispatch(
     }
 }
 
-// ---------------------------------------------------------------------------
-// CMD_PROXY_REQUEST (0x0001) — relay mode (default)
-//   Initiates a TLS relay session.  Returns the target host:port and initial
-//   TLS bytes (ClientHello) for the CA to send.  The CA then enters a relay
-//   loop using CMD_RELAY_DATA.
-//
-//   params[0] MemrefInput  — JSON ProxyRequest (CA → TA)
-//   params[1] ValueOutput  — {a: BIZ_RELAY_START, b: 0} or error biz code
-//   params[2] MemrefOutput — target "host:port" (on RELAY_START)
-//   params[3] MemrefOutput — initial TLS bytes (on RELAY_START)
-// ---------------------------------------------------------------------------
-
+/// CMD_PROXY_REQUEST (0x0001) — relay mode (default).
+///
+/// Initiates a TEEC relay session for proxying an HTTPS request to an LLM API.
+///
+/// # Logic
+/// 1. Deserialize `params[0]` as JSON `ProxyRequest` (key_id, endpoint_url,
+///    method, headers, body).  Return `BIZ_ERR_BAD_JSON` on parse failure.
+/// 2. Call `prepare_proxy_request()` to validate whitelist and inject the
+///    `Authorization: Bearer <key>` header from the key store.  Return
+///    `BIZ_ERR_FORBIDDEN` or `BIZ_ERR_KEY_NOT_FOUND` on validation failure.
+/// 3. Create a `RelaySession` via `RelaySession::new()`, which configures
+///    rustls with Mozilla root certificates and generates the TLS ClientHello.
+///    The entire rustls call is wrapped in `catch_unwind` to handle panics
+///    from ring/rustls in the x-kernel environment.
+/// 4. Store the session in `active_relay` for subsequent `CMD_RELAY_DATA` calls.
+/// 5. Return `BIZ_RELAY_START` with the target "host:port" in `params[2]` and
+///    the initial TLS bytes (ClientHello) in `params[3]`.
+///
+/// # TEEC Parameters
+/// - `params[0]` MemrefInput:  JSON `ProxyRequest`
+/// - `params[1]` ValueOutput:  `{a: BIZ_RELAY_START, b: 0}` on success,
+///                             or `{a: BIZ_ERR_*, b: error_code}` on failure
+/// - `params[2]` MemrefOutput: target address string `"host:port"`
+/// - `params[3]` MemrefOutput: initial TLS bytes (~300-1500 bytes ClientHello)
+///
+/// # Returns
+/// `TeeResponse::InvokeCommand` with the populated output parameters.
 #[cfg(not(any(feature = "direct-http", feature = "vsock-forwarder")))]
 fn invoke_proxy_relay(
     params: Parameters,
@@ -427,13 +501,39 @@ fn invoke_proxy_relay(
     }
 }
 
-// ---------------------------------------------------------------------------
-// CMD_RELAY_DATA (0x0006)
-//   params[0] MemrefInput  — bytes received from TCP server (empty = EOF)
-//   params[1] ValueOutput  — {a: BIZ_RELAY_CONTINUE|DONE|ERR, b: http_status}
-//   params[2] MemrefOutput — TLS bytes to send (CONTINUE) or ProxyResponse JSON (DONE)
-// ---------------------------------------------------------------------------
-
+/// CMD_RELAY_DATA (0x0006) — process one relay round-trip.
+///
+/// Pumps the rustls TLS state machine with ciphertext received from the CA's
+/// TCP connection to the LLM API server.
+///
+/// # Logic
+/// 1. Retrieve the active `RelaySession` from `active_relay`.  Return
+///    `BIZ_ERR_TRANSPORT` if no session is active (CA called relay_data
+///    without a prior proxy_request).
+/// 2. Call `session.process_relay(server_data)` with the ciphertext from
+///    `params[0]`.  The call is wrapped in `catch_unwind` for panic safety.
+/// 3. Map the `RelayResult` to a TEEC response:
+///    - `Continue`: TLS handshake in progress.  `params[2]` contains outgoing
+///      TLS bytes for the CA to send to the server.
+///    - `Streaming`: SSE streaming mode — `params[2]` contains decrypted HTTP
+///      plaintext (headers on first chunk, then SSE body).  `params[3]` has
+///      any outgoing TLS bytes.  TA does NOT accumulate the response.
+///    - `Done`: response complete.  For non-streaming: `params[2]` has the full
+///      JSON `ProxyResponse`, `params[1].b` has the HTTP status code.  For
+///      streaming: `params[2]` is empty (all data was returned via Streaming).
+///      `params[3]` may contain final TLS bytes (e.g. close_notify).
+///      The relay session is cleared (`active_relay = None`).
+///    - `Error`: unrecoverable TLS/HTTP error.  Session is cleared.
+///    - Panic: caught and mapped to `BIZ_ERR_TRANSPORT`.  Session is cleared.
+///
+/// # TEEC Parameters
+/// - `params[0]` MemrefInput:  ciphertext from TCP server (empty slice = EOF)
+/// - `params[1]` ValueOutput:  `{a: BIZ_RELAY_CONTINUE|STREAMING|DONE|ERR, b: detail}`
+/// - `params[2]` MemrefOutput: content depends on status (see above)
+/// - `params[3]` MemrefOutput: outgoing TLS bytes (STREAMING/DONE)
+///
+/// # Returns
+/// `TeeResponse::InvokeCommand` with the populated output parameters.
 #[cfg(not(any(feature = "direct-http", feature = "vsock-forwarder")))]
 fn invoke_relay_data(
     params: Parameters,
@@ -500,13 +600,21 @@ fn invoke_relay_data(
     }
 }
 
-// ---------------------------------------------------------------------------
-// CMD_PROXY_REQUEST (0x0001) — legacy vsock-forwarder / direct-http mode
-//   params[0] MemrefInput  — JSON ProxyRequest
-//   params[1] ValueOutput  — {a: biz_code, b: http_status_or_error_code}
-//   params[2] MemrefOutput — JSON ProxyResponse (only on BIZ_SUCCESS)
-// ---------------------------------------------------------------------------
-
+/// CMD_PROXY_REQUEST (0x0001) — legacy mode (vsock-forwarder / direct-http).
+///
+/// Unlike the relay mode, this executes the **entire** HTTP request in a
+/// single TEEC InvokeCommand call:
+/// 1. Deserialize `ProxyRequest` from `params[0]`
+/// 2. Call `proxy::handle_proxy()` which runs the executor (ureq for direct-http,
+///    or tls_proxy::execute_via_tls_forwarder for vsock-forwarder mode)
+/// 3. On success: serialize `ProxyResponse` to `params[2]`, set `params[1]` to
+///    `{a: BIZ_SUCCESS, b: http_status}`
+/// 4. On error: map error code to `BIZ_ERR_*` in `params[1]`
+///
+/// # TEEC Parameters
+/// - `params[0]` MemrefInput:  JSON `ProxyRequest`
+/// - `params[1]` ValueOutput:  `{a: biz_code, b: http_status_or_error}`
+/// - `params[2]` MemrefOutput: JSON `ProxyResponse` (only on `BIZ_SUCCESS`)
 #[cfg(any(feature = "direct-http", feature = "vsock-forwarder"))]
 fn invoke_proxy(
     params: Parameters,
@@ -551,12 +659,7 @@ fn invoke_proxy(
     }
 }
 
-// ---------------------------------------------------------------------------
-// CMD_PROVISION_KEY (0x0002)
-//   params[0] MemrefInput  — JSON {slot: u32, key: String, provider: String}
-//   params[1] ValueOutput  — {a: biz_code, b: 0}
-// ---------------------------------------------------------------------------
-
+/// JSON payload for CMD_PROVISION_KEY.
 #[derive(serde::Deserialize)]
 struct ProvisionKeyRequest {
     slot: u32,
@@ -564,6 +667,19 @@ struct ProvisionKeyRequest {
     provider: String,
 }
 
+/// CMD_PROVISION_KEY (0x0002) — store an API key in a named slot.
+///
+/// # Logic
+/// 1. Deserialize `params[0]` as JSON `{slot, key, provider}`.
+///    Return `BIZ_ERR_BAD_JSON` on parse failure.
+/// 2. Call `key_store.provision(slot, key, provider)` which stores the key
+///    in memory and immediately persists via the configured backend
+///    (FilePersistence for dev, TeePersistence for production TEE storage).
+/// 3. Return `BIZ_SUCCESS`.
+///
+/// # TEEC Parameters
+/// - `params[0]` MemrefInput:  JSON `{"slot": 0, "key": "sk-...", "provider": "minimax"}`
+/// - `params[1]` ValueOutput:  `{a: BIZ_SUCCESS, b: 0}` or `{a: BIZ_ERR_BAD_JSON, b: 0}`
 fn invoke_provision_key(params: Parameters, key_store: &mut KeyStore) -> TeeResponse {
     let payload = &params.0.raw.data;
     let req: ProvisionKeyRequest = match serde_json::from_slice(payload) {
@@ -578,12 +694,18 @@ fn invoke_provision_key(params: Parameters, key_store: &mut KeyStore) -> TeeResp
     make_value_response(BIZ_SUCCESS, 0)
 }
 
-// ---------------------------------------------------------------------------
-// CMD_REMOVE_KEY (0x0003)
-//   params[0] ValueInput   — {a: slot_id, b: 0}
-//   params[1] ValueOutput  — {a: biz_code, b: 0}
-// ---------------------------------------------------------------------------
-
+/// CMD_REMOVE_KEY (0x0003) — remove an API key from a slot.
+///
+/// # Logic
+/// 1. Read `slot_id` from `params[0].value.a` (ValueInput, not MemrefInput,
+///    since a slot ID is a single u32 — no JSON needed).
+/// 2. Call `key_store.remove(slot)`.  If the slot existed, return `BIZ_SUCCESS`.
+///    If not, return `{a: BIZ_ERR_KEY_NOT_FOUND, b: slot_id}`.
+///
+/// # TEEC Parameters
+/// - `params[0]` ValueInput:   `{a: slot_id, b: 0}`
+/// - `params[1]` ValueOutput:  `{a: BIZ_SUCCESS, b: 0}` or
+///                             `{a: BIZ_ERR_KEY_NOT_FOUND, b: slot_id}`
 fn invoke_remove_key(params: Parameters, key_store: &mut KeyStore) -> TeeResponse {
     let slot = params.0.raw.value.a;
     if key_store.remove(slot) {
@@ -595,12 +717,16 @@ fn invoke_remove_key(params: Parameters, key_store: &mut KeyStore) -> TeeRespons
     }
 }
 
-// ---------------------------------------------------------------------------
-// CMD_LIST_SLOTS (0x0004)
-//   params[0] MemrefOutput — JSON Vec<u32> of occupied slot IDs
-//   params[1] ValueOutput  — {a: BIZ_SUCCESS, b: slot_count}
-// ---------------------------------------------------------------------------
-
+/// CMD_LIST_SLOTS (0x0004) — return all occupied key slot IDs.
+///
+/// # Logic
+/// 1. Call `key_store.list_slots()` to get a sorted `Vec<u32>` of occupied IDs.
+/// 2. Serialize as JSON array (e.g. `[0, 1, 7]`) into `params[0]`.
+/// 3. Set `params[1]` to `{a: BIZ_SUCCESS, b: slot_count}`.
+///
+/// # TEEC Parameters
+/// - `params[0]` MemrefOutput: JSON `Vec<u32>` (e.g. `[0, 1, 7]`)
+/// - `params[1]` ValueOutput:  `{a: BIZ_SUCCESS, b: number_of_slots}`
 fn invoke_list_slots(key_store: &KeyStore) -> TeeResponse {
     let slots = key_store.list_slots();
     let count = slots.len() as u32;
@@ -613,17 +739,27 @@ fn invoke_list_slots(key_store: &KeyStore) -> TeeResponse {
     TeeResponse::InvokeCommand { params: out, result: TEE_SUCCESS }
 }
 
-// ---------------------------------------------------------------------------
-// CMD_ADD_WHITELIST (0x0005)
-//   params[0] MemrefInput  — JSON {pattern: String}
-//   params[1] ValueOutput  — {a: biz_code, b: 0}
-// ---------------------------------------------------------------------------
-
+/// JSON payload for CMD_ADD_WHITELIST.
 #[derive(serde::Deserialize)]
 struct AddWhitelistRequest {
     pattern: String,
 }
 
+/// CMD_ADD_WHITELIST (0x0005) — add a URL prefix pattern to the whitelist.
+///
+/// # Logic
+/// 1. Deserialize `params[0]` as JSON `{"pattern": "https://api.example.com/"}`.
+///    Return `BIZ_ERR_BAD_JSON` on parse failure.
+/// 2. Call `whitelist.add_entry(pattern)` which appends the pattern (deduplicates)
+///    and persists non-default entries to disk/TEE storage.
+/// 3. Return `BIZ_SUCCESS`.
+///
+/// The whitelist uses prefix matching: `endpoint_url.starts_with(pattern)`.
+/// Built-in defaults (minimax, moonshot) are always present and cannot be removed.
+///
+/// # TEEC Parameters
+/// - `params[0]` MemrefInput:  JSON `{"pattern": "https://..."}`
+/// - `params[1]` ValueOutput:  `{a: BIZ_SUCCESS, b: 0}` or `{a: BIZ_ERR_BAD_JSON, b: 0}`
 fn invoke_add_whitelist(params: Parameters, whitelist: &mut Whitelist) -> TeeResponse {
     let payload = &params.0.raw.data;
     let req: AddWhitelistRequest = match serde_json::from_slice(payload) {
@@ -638,10 +774,18 @@ fn invoke_add_whitelist(params: Parameters, whitelist: &mut Whitelist) -> TeeRes
     make_value_response(BIZ_SUCCESS, 0)
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
+/// Extract a human-readable message from a caught panic payload.
+///
+/// ring and rustls may panic in the x-kernel environment when a syscall
+/// (e.g. getrandom, clock_gettime) is not fully supported.  All TLS calls
+/// are wrapped in `catch_unwind`; this function formats the caught panic
+/// as a loggable string.
+///
+/// # Arguments
+/// * `panic_info` - the `Box<dyn Any + Send>` from `catch_unwind`'s `Err`
+///
+/// # Returns
+/// A string like `"TLS panic: <message>"` or `"TLS panic: unknown cause"`.
 fn format_panic_message(panic_info: &Box<dyn std::any::Any + Send>) -> String {
     if let Some(s) = panic_info.downcast_ref::<&str>() {
         format!("TLS panic: {s}")
@@ -652,6 +796,17 @@ fn format_panic_message(panic_info: &Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
+/// Build a `TeeResponse::InvokeCommand` with only `params[1]` as ValueOutput.
+///
+/// Used by commands that return a business code + optional detail value
+/// without any MemrefOutput data (e.g. provision-key success, error responses).
+///
+/// # Arguments
+/// * `biz_code` - business result code (e.g. `BIZ_SUCCESS`, `BIZ_ERR_BAD_JSON`)
+/// * `detail` - secondary value (e.g. HTTP status code, slot ID on error, or 0)
+///
+/// # Returns
+/// `TeeResponse::InvokeCommand { params[1].value = {a: biz_code, b: detail}, result: TEE_SUCCESS }`
 fn make_value_response(biz_code: u32, detail: u32) -> TeeResponse {
     let mut out = Parameters::default();
     out.1.param_type = ParamType::ValueOutput;

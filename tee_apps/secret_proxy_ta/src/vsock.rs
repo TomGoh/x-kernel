@@ -13,7 +13,10 @@ const AF_VSOCK: i32 = 40;
 const SOCK_STREAM: i32 = 1;
 pub const VMADDR_CID_HOST: u32 = 2;
 
-/// Matches x-kernel's sockaddr_vm at api/kapi/src/socket.rs:218-228
+/// AF_VSOCK socket address structure.
+///
+/// Matches x-kernel's `sockaddr_vm` at `api/kapi/src/socket.rs:218-228`.
+/// Must be `#[repr(C)]` to match the kernel ABI exactly (16 bytes total).
 #[repr(C)]
 struct SockaddrVm {
     svm_family: u16,
@@ -43,10 +46,19 @@ impl SockaddrVm {
     }
 }
 
+/// Convenience wrapper for `io::Error::last_os_error()`.
 fn last_os_error() -> io::Error {
     io::Error::last_os_error()
 }
 
+/// Create a raw AF_VSOCK SOCK_STREAM socket file descriptor.
+///
+/// Calls `libc::socket(AF_VSOCK, SOCK_STREAM, 0)`.  In x-kernel, this
+/// syscall routes through the kernel's vsock driver which uses xtransport
+/// (pKVM-safe, no shared memory).
+///
+/// # Returns
+/// The raw file descriptor on success, or `io::Error` on failure.
 fn vsock_socket() -> io::Result<RawFd> {
     let fd = unsafe { libc::socket(AF_VSOCK, SOCK_STREAM, 0) };
     if fd < 0 {
@@ -56,13 +68,32 @@ fn vsock_socket() -> io::Result<RawFd> {
     }
 }
 
-// --- VsockStream ---
-
+/// A connected AF_VSOCK stream socket.
+///
+/// Provides a `Read + Write + Drop` interface over a raw vsock file descriptor.
+/// Used by the legacy `tls_proxy.rs` path to connect outbound to the
+/// `tls_forwarder` on the Linux host (CID=2, port 5001).
+///
+/// In the default relay mode (`relay.rs`), this struct is not used — all
+/// communication goes through the TEEC bridge instead.
 pub struct VsockStream {
     fd: RawFd,
 }
 
 impl VsockStream {
+    /// Connect to a vsock endpoint identified by CID and port.
+    ///
+    /// # Arguments
+    /// * `cid` - Context ID of the target (2 = VMADDR_CID_HOST for Linux host)
+    /// * `port` - vsock port number (e.g. 5001 for tls_forwarder)
+    ///
+    /// # Returns
+    /// A connected `VsockStream` on success.  The underlying socket is closed
+    /// automatically when the stream is dropped.
+    ///
+    /// # Errors
+    /// Returns `io::Error` if `socket()` or `connect()` fails (e.g. vsock
+    /// not available, host not listening on the port).
     pub fn connect(cid: u32, port: u32) -> io::Result<Self> {
         let fd = vsock_socket()?;
         let addr = SockaddrVm::new(cid, port);

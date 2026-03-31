@@ -1,6 +1,28 @@
-//! Diagnostic tool to isolate the TLS crash in x-kernel.
-//! Tests each ring/rustls operation individually to find exactly which one crashes.
+//! TLS environment diagnostic tool for x-kernel.
+//!
+//! Tests each ring/rustls operation individually to isolate which specific
+//! operation causes a crash or panic in the x-kernel environment.  This was
+//! created during Phase 3 debugging when rustls panicked due to missing
+//! `CNTVCT_EL0` timer access (fixed in x-kernel's `fp.rs`).
+//!
+//! Gated behind `#[cfg(feature = "vsock-forwarder")]` — not compiled in
+//! the default relay mode.
+//!
+//! # Tested operations
+//! 1. `getrandom` syscall (SYS_getrandom)
+//! 2. `getauxval(AT_HWCAP)` — ARM hardware capabilities
+//! 3. `ring::SystemRandom` — CSPRNG
+//! 4. `ring::digest::digest` — SHA-256
+//! 5. `ring::aead` — AES-128-GCM encryption
+//! 6. `ring::agreement` — X25519 key exchange
+//! 7. `ring::agreement` — P-256 ECDH
+//! 8. `rustls::ClientConnection::new` — full TLS client init
+//! 9. Same on a thread with 2MB stack (tests stack-size related panics)
+//! 10-11. Tests with/without certificate verification
 
+/// Run all TLS diagnostic tests, printing results to stderr.
+/// Each test is wrapped in `catch_unwind` so a single failure doesn't
+/// prevent subsequent tests from running.
 pub fn run_diagnostics() {
     eprintln!("=== TLS Diagnostics ===");
 

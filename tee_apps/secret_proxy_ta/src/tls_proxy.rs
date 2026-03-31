@@ -1,3 +1,14 @@
+//! Legacy TLS-over-vsock executor (requires standalone `tls_forwarder`).
+//!
+//! This module is gated behind `#[cfg(feature = "vsock-forwarder")]` and is
+//! NOT used in the default TEEC relay mode.  It connects outbound to the
+//! `tls_forwarder` process on the Linux host via vsock port 5001, wraps the
+//! vsock stream in `rustls::StreamOwned` for transparent TLS I/O, and
+//! sends/receives the full HTTP request/response in a single call.
+//!
+//! In the default relay mode (`relay.rs`), TLS is driven as a byte-in/byte-out
+//! state machine instead, and the CA handles TCP I/O directly.
+
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -9,9 +20,12 @@ use crate::http_parser::parse_http_response;
 use crate::protocol::{HttpMethod, ProxyResponse};
 use crate::vsock::VsockStream;
 
-const FORWARDER_CID: u32 = 2;    // VMADDR_CID_HOST — forwarder runs on Linux host
+/// CID of the Linux host (VMADDR_CID_HOST).  The tls_forwarder runs here.
+const FORWARDER_CID: u32 = 2;
+/// Vsock port where the tls_forwarder listens.
 const FORWARDER_PORT: u32 = 5001;
 
+/// Convert an [`HttpMethod`] enum to its HTTP/1.1 string representation.
 fn method_str(m: &HttpMethod) -> &'static str {
     match m {
         HttpMethod::Get => "GET",
@@ -22,13 +36,36 @@ fn method_str(m: &HttpMethod) -> &'static str {
     }
 }
 
-/// Execute an HTTP request by:
-/// 1. Connecting to the TlsForwarder via vsock
-/// 2. Telling it which host:port to relay to
-/// 3. Performing TLS handshake + encrypted HTTP through rustls
-/// 4. Decrypting the response
+/// Execute a complete HTTP request through the TLS forwarder (legacy path).
 ///
-/// The forwarder only sees TLS ciphertext — it cannot read the Authorization header.
+/// # Logic
+/// 1. `VsockStream::connect(CID=2, port=5001)` — connect to the tls_forwarder
+///    process on the Linux host.
+/// 2. Send target header `"host:port\n"` so the forwarder knows where to TCP connect.
+/// 3. Configure rustls with Mozilla root certificates (webpki-roots).
+/// 4. Wrap the vsock stream in `rustls::StreamOwned` — all subsequent I/O is
+///    automatically TLS-encrypted.
+/// 5. Build and write the HTTP/1.1 request through the TLS stream.
+/// 6. Read the HTTP response headers byte-by-byte until `\r\n\r\n` (max 64KB).
+/// 7. Parse `Content-Length` from headers; read the body accordingly (or bounded
+///    read up to 10MB if no Content-Length).
+/// 8. Parse the raw bytes into a [`ProxyResponse`] via [`parse_http_response`].
+///
+/// The entire call is wrapped in `catch_unwind` because ring/rustls may panic
+/// in the x-kernel environment if certain syscalls are not fully supported.
+///
+/// # Arguments
+/// * `method` - HTTP method enum
+/// * `url` - target HTTPS URL
+/// * `headers` - HTTP headers (Authorization already injected)
+/// * `body` - request body bytes
+///
+/// # Returns
+/// `Ok(ProxyResponse)` on success, `Err((status_code, message))` on failure.
+///
+/// # Security
+/// The forwarder only sees TLS ciphertext — it cannot read the Authorization
+/// header or any request/response content.
 pub fn execute_via_tls_forwarder(
     method: &HttpMethod,
     url: &str,
@@ -56,6 +93,8 @@ pub fn execute_via_tls_forwarder(
     }
 }
 
+/// Inner implementation of [`execute_via_tls_forwarder`] without panic catching.
+/// See the outer function for full documentation.
 fn execute_via_tls_forwarder_inner(
     method: &HttpMethod,
     url: &str,

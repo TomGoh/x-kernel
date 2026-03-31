@@ -1,3 +1,37 @@
+//! teec_cc_bridge — GP TEE protocol bridge between the CA and TA.
+//!
+//! Runs inside the x-kernel TEE VM.  Listens on vsock port 9999 via the
+//! virga server (xtransport, pKVM-safe), accepts TLS connections from the
+//! CA's rust-libteec client, and forwards GP TEE requests to the appropriate
+//! TA via Unix sockets.
+//!
+//! # Communication chain
+//! ```text
+//! CA (host, rust-libteec)
+//!   → virga TLS (SM4-128-GCM with SM3, PSK-based)
+//!   → vsock port 9999 (xtransport, works across pKVM boundary)
+//!   → this bridge (TEE userspace)
+//!   → Unix socket /tmp/{ta-uuid}.sock
+//!   → TA process (e.g. secret_proxy_ta)
+//! ```
+//!
+//! # Protocol translation
+//! The bridge translates between two wire formats:
+//! - **Inbound** (CA → bridge): postcard-serialized `CcRequest` with
+//!   `PacketHeader` (8-byte type + 8-byte size) and 512-byte chunked
+//!   reads with 4-byte keepalive ACKs.
+//! - **Outbound** (bridge → TA): bincode-serialized `TeeRequest` with
+//!   4-byte native-endian length prefix.
+//!
+//! The bridge does NOT inspect `cmd_id` or parameter contents — it is
+//! completely transparent to the business logic.  This means new commands
+//! (e.g. CMD_RELAY_DATA for the TEEC relay protocol) work without any
+//! bridge changes.
+//!
+//! # TLS configuration
+//! Uses SM4-128-GCM with SM3 hash (Chinese national cryptography standard),
+//! PSK-based authentication derived from deterministic key material.
+
 use std::{
     io::{Read, Write},
     os::unix::net::UnixStream,
@@ -23,13 +57,19 @@ use postcard::{from_bytes, to_allocvec};
 use serde::{Deserialize, Serialize};
 use virga::server::{ServerConfig, ServerManager};
 
+/// Vsock port the bridge listens on.  The CA's rust-libteec connects here.
 const VSOCK_PORT: u32 = 9999;
+/// Chunk size for the keepalive ACK protocol (must match rust-libteec client).
 const CHUNK_SIZE: u32 = 512;
+/// PSK derivation inputs — deterministic key shared between CA and bridge.
 const PKG: &str = "cc-utils";
 const KYLINOS: &str = "www.kylinos.cn";
 const TEEC: &str = "libcc_teec";
+/// GP TEE error code returned when the bridge cannot forward to the TA.
 const TEE_ERROR_COMMUNICATION: u32 = 0xFFFF000E;
 
+/// GP TEE operation type — identifies what kind of TEEC call this is.
+/// Decoded from the `data_type` field of the [`PacketHeader`].
 #[derive(Debug, PartialEq, Eq)]
 enum PacketType {
     Unknown = 0,
@@ -51,13 +91,19 @@ impl From<u64> for PacketType {
     }
 }
 
+/// Fixed-size header preceding each TEEC request on the TLS stream.
+/// Read as raw bytes via `bytemuck::from_bytes` (16 bytes, C layout).
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Pod, Zeroable)]
 struct PacketHeader {
+    /// Operation type (1=OpenSession, 2=CloseSession, 3=InvokeCommand, 4=Cancel).
     data_type: u64,
+    /// Size of the postcard-encoded payload that follows this header.
     data_size: u64,
 }
 
+/// Inbound request from the CA (postcard-serialized).
+/// "Cc" = Confidential Computing — the wire format used by rust-libteec.
 #[derive(Serialize, Deserialize)]
 enum CcRequest {
     OpenSession {
@@ -78,6 +124,7 @@ enum CcRequest {
     },
 }
 
+/// Outbound response to the CA (postcard-serialized).
 #[derive(Serialize, Deserialize)]
 enum CcResponse {
     OpenSession { session_id: u32, result: u32 },
@@ -119,6 +166,9 @@ enum CcParamType {
     MemrefInout = 7,
 }
 
+/// Request forwarded to the TA (bincode-serialized).
+/// "Tee" = Trusted Execution Environment — the wire format on the Unix socket
+/// between this bridge and the TA process.
 #[derive(Encode, Decode, Clone)]
 enum TeeRequest {
     OpenSession {
@@ -139,6 +189,7 @@ enum TeeRequest {
     },
 }
 
+/// Response received from the TA (bincode-serialized).
 #[derive(Encode, Decode)]
 enum TeeResponse {
     OpenSession { session_id: u32, result: u32 },
@@ -179,6 +230,15 @@ enum TeeParamType {
     MemrefInout = 7,
 }
 
+/// Generate the Pre-Shared Key (PSK) for the TLS connection.
+///
+/// Deterministically derives a 32-byte key using SM3 hash of three fixed
+/// strings: KYLINOS + PKG + TEEC.  Both the CA (rust-libteec) and the bridge
+/// use the same derivation, so they can authenticate each other without
+/// exchanging certificates.
+///
+/// # Returns
+/// 32-byte PSK on success, or `mbedtls::Error` if SM3 hashing fails.
 fn generate_psk() -> Result<[u8; 32], mbedtls::Error> {
     let mut psk = [0u8; 32];
     let mut ctx = Md::new(Type::SM3)?;
@@ -189,6 +249,14 @@ fn generate_psk() -> Result<[u8; 32], mbedtls::Error> {
     Ok(psk)
 }
 
+/// Convert CC (Confidential Computing) parameters to TEE parameters.
+///
+/// Maps each of the 4 parameters from the postcard `CcParameter` format
+/// (used by rust-libteec on the CA side) to the bincode `TeeParameter`
+/// format (used by the TA on the Unix socket side).
+///
+/// The data and values are copied as-is — only the wrapper types differ.
+/// This is why the bridge is transparent to `cmd_id` and parameter content.
 fn map_params_to_tee(in_params: CcParameters) -> TeeParameters {
     fn one(p: CcParameter) -> TeeParameter {
         TeeParameter {
@@ -218,6 +286,9 @@ fn map_params_to_tee(in_params: CcParameters) -> TeeParameters {
     )
 }
 
+/// Convert TEE parameters back to CC parameters (reverse of [`map_params_to_tee`]).
+///
+/// Used for the response path: TA → bridge → CA.
 fn map_params_to_cc(in_params: TeeParameters) -> CcParameters {
     fn one(p: TeeParameter) -> CcParameter {
         CcParameter {
@@ -247,6 +318,28 @@ fn map_params_to_cc(in_params: TeeParameters) -> CcParameters {
     )
 }
 
+/// Forward a TeeRequest to the TA via Unix socket and read the TeeResponse.
+///
+/// # Logic
+/// 1. Determine the socket path: for `OpenSession`, extract the UUID from the
+///    request.  For other requests, use the `uuid_for_path` from the active session.
+///    The path is `/tmp/{uuid}.sock` (e.g. `/tmp/a3f79c15-...sock`).
+/// 2. Connect to the TA's Unix socket.
+/// 3. Encode the `TeeRequest` with bincode, prepend 4-byte native-endian length.
+/// 4. Write length + payload to the socket.
+/// 5. Read the bincode `TeeResponse` from the socket (up to 8KB).
+/// 6. Decode and return the response.
+///
+/// Each call opens a new Unix socket connection.  The TA's `handle_connection`
+/// reads exactly one request and writes one response per connection.
+///
+/// # Arguments
+/// * `req` - the TeeRequest to forward
+/// * `uuid_for_path` - cached UUID from OpenSession (None for OpenSession itself)
+///
+/// # Returns
+/// The TA's `TeeResponse`, or `io::Error` if the socket is unreachable or
+/// the response cannot be decoded.
 fn forward_to_ta(req: TeeRequest, uuid_for_path: Option<&str>) -> std::io::Result<TeeResponse> {
     let path = match (&req, uuid_for_path) {
         (TeeRequest::OpenSession { uuid, .. }, _) => format!("/tmp/{uuid}.sock"),
@@ -274,6 +367,29 @@ fn forward_to_ta(req: TeeRequest, uuid_for_path: Option<&str>) -> std::io::Resul
     Ok(resp)
 }
 
+/// Handle one TLS connection from a CA client.
+///
+/// A single TEEC session (OpenSession → InvokeCommand* → CloseSession) runs
+/// over one TLS connection.  This function loops reading requests until the
+/// client disconnects (EOF on the TLS stream).
+///
+/// # Per-request logic
+/// 1. Read 16-byte `PacketHeader` from the TLS stream (type + payload size).
+/// 2. Read the postcard-encoded payload in 512-byte chunks.  After each chunk,
+///    send a 4-byte keepalive ACK (`[0u8; 4]`) — required by rust-libteec.
+/// 3. Deserialize `CcRequest` from postcard bytes.
+/// 4. Convert `CcParameters` → `TeeParameters` via [`map_params_to_tee`].
+/// 5. Forward the `TeeRequest` to the TA via [`forward_to_ta`] (Unix socket).
+/// 6. If forwarding fails, return `TEE_ERROR_COMMUNICATION` to the CA.
+/// 7. Convert the TA's `TeeResponse` back to `CcResponse` via [`map_params_to_cc`].
+/// 8. Encode with postcard, write 4-byte length + payload back through TLS.
+///
+/// # Arguments
+/// * `tls` - established TLS context over a virga server connection
+///
+/// # Returns
+/// `Ok(())` when the client disconnects cleanly (EOF).
+/// `Err(io::Error)` on protocol errors or TLS failures.
 fn handle_one_connection(mut tls: Context<virga::VirgeServer>) -> std::io::Result<()> {
     let mut active_uuid: Option<String> = None;
     loop {

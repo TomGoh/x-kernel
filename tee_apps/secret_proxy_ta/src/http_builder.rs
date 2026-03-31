@@ -1,11 +1,40 @@
+//! HTTP/1.1 request construction utilities.
+//!
+//! Used by both the TEEC relay (`relay.rs`) and the legacy vsock-forwarder
+//! (`tls_proxy.rs`) to build raw HTTP/1.1 request bytes that are then
+//! encrypted by rustls and sent to the LLM API server.
+
 use std::collections::HashMap;
 
+/// Components extracted from a URL string.
 pub struct ParsedUrl {
+    /// Hostname without scheme (e.g. "api.minimax.chat")
     pub host: String,
+    /// Port number (defaults to 443 for https, 80 for http)
     pub port: u16,
+    /// Path including leading slash (e.g. "/v1/text/chatcompletion_v2")
     pub path: String,
 }
 
+/// Parse a URL into host, port, and path components.
+///
+/// Handles `https://`, `http://`, and bare URLs.  If the port is not
+/// explicitly specified, defaults to 443 (https) or 80 (http).
+///
+/// # Arguments
+/// * `url` - full URL string (e.g. "https://api.minimax.chat/v1/chat")
+///
+/// # Returns
+/// A [`ParsedUrl`] with the extracted components.
+///
+/// # Examples
+/// ```text
+/// parse_url("https://api.minimax.chat/v1/chat")
+///   → ParsedUrl { host: "api.minimax.chat", port: 443, path: "/v1/chat" }
+///
+/// parse_url("https://localhost:8443/api")
+///   → ParsedUrl { host: "localhost", port: 8443, path: "/api" }
+/// ```
 pub fn parse_url(url: &str) -> ParsedUrl {
     // Strip scheme
     let without_scheme = if let Some(rest) = url.strip_prefix("https://") {
@@ -41,6 +70,36 @@ pub fn parse_url(url: &str) -> ParsedUrl {
     }
 }
 
+/// Build a raw HTTP/1.1 request as a byte vector.
+///
+/// Constructs the request line, Host header, user-provided headers,
+/// Content-Length (if body is non-empty), and `Connection: close`.
+///
+/// **Important**: Callers must NOT include `Content-Length` in the `headers`
+/// map — this function adds it automatically based on `body.len()`.
+/// `Connection: close` is always appended, so each request uses a fresh
+/// TCP+TLS connection (no keep-alive).
+///
+/// # Arguments
+/// * `method` - HTTP method string ("GET", "POST", etc.)
+/// * `url` - full URL (used to extract host and path via [`parse_url`])
+/// * `headers` - HTTP headers to include (e.g. Content-Type, Authorization)
+/// * `body` - request body bytes (empty for GET requests)
+///
+/// # Returns
+/// Complete HTTP/1.1 request as bytes, ready to write to a TLS stream.
+///
+/// # Example output
+/// ```text
+/// POST /v1/chat HTTP/1.1\r\n
+/// Host: api.minimax.chat\r\n
+/// Content-Type: application/json\r\n
+/// Authorization: Bearer sk-...\r\n
+/// Content-Length: 185\r\n
+/// Connection: close\r\n
+/// \r\n
+/// {"model":"MiniMax-Text-01",...}
+/// ```
 pub fn build_http_request(
     method: &str,
     url: &str,
