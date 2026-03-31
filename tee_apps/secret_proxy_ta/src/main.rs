@@ -52,6 +52,7 @@ const BIZ_SUCCESS:          u32 = 0x900D;
 const BIZ_RELAY_START:      u32 = 0x9001;
 const BIZ_RELAY_CONTINUE:   u32 = 0x9002;
 const BIZ_RELAY_DONE:       u32 = 0x9003;
+const BIZ_RELAY_STREAMING:  u32 = 0x9004;
 const BIZ_ERR_BAD_JSON:     u32 = 0xE001;
 const BIZ_ERR_KEY_NOT_FOUND: u32 = 0xE004;
 const BIZ_ERR_FORBIDDEN:    u32 = 0xE005;
@@ -459,6 +460,16 @@ fn invoke_relay_data(
             out.1.raw.value = Value { a: BIZ_RELAY_CONTINUE, b: 0 };
             out.2.param_type = ParamType::MemrefOutput;
             out.2.raw.data = tls_bytes_to_send;
+            TeeResponse::InvokeCommand { params: out, result: TEE_SUCCESS }
+        }
+        Ok(relay::RelayResult::Streaming { plaintext, tls_bytes_to_send }) => {
+            let mut out = Parameters::default();
+            out.1.param_type = ParamType::ValueOutput;
+            out.1.raw.value = Value { a: BIZ_RELAY_STREAMING, b: 0 };
+            out.2.param_type = ParamType::MemrefOutput;
+            out.2.raw.data = plaintext;
+            out.3.param_type = ParamType::MemrefOutput;
+            out.3.raw.data = tls_bytes_to_send;
             TeeResponse::InvokeCommand { params: out, result: TEE_SUCCESS }
         }
         Ok(relay::RelayResult::Done { response, tls_bytes_to_send }) => {
