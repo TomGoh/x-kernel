@@ -184,14 +184,23 @@ impl RelaySession {
     pub fn process_relay(&mut self, server_data: &[u8]) -> RelayResult {
         let is_eof = server_data.is_empty();
 
-        // 1. Feed server ciphertext to rustls
+        // 1. Feed ALL server ciphertext to rustls.
+        //    read_tls() may consume only one TLS record per call, so we loop
+        //    until the cursor is fully consumed.  This is critical when multiple
+        //    TLS records arrive in a single TCP read (common with serve mode).
         if !is_eof {
             let mut cursor = Cursor::new(server_data);
-            if let Err(e) = self.tls_conn.read_tls(&mut cursor) {
-                return RelayResult::Error {
-                    code: 502,
-                    message: format!("TLS read_tls failed: {e}"),
-                };
+            while (cursor.position() as usize) < server_data.len() {
+                match self.tls_conn.read_tls(&mut cursor) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) => {
+                        return RelayResult::Error {
+                            code: 502,
+                            message: format!("TLS read_tls failed: {e}"),
+                        };
+                    }
+                }
             }
         }
 

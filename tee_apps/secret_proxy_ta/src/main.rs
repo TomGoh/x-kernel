@@ -204,13 +204,15 @@ fn main() {
     for stream in listener.incoming() {
         match stream {
             Ok(mut conn) => {
+                eprintln!("SecretProxyTA: accepted new connection from bridge");
                 #[cfg(not(any(feature = "direct-http", feature = "vsock-forwarder")))]
                 let result = handle_connection(&mut conn, &mut key_store, &mut whitelist, &mut active_relay);
                 #[cfg(any(feature = "direct-http", feature = "vsock-forwarder"))]
                 let result = handle_connection(&mut conn, &mut key_store, &mut whitelist);
 
-                if let Err(e) = result {
-                    eprintln!("SecretProxyTA: connection error: {e}");
+                match &result {
+                    Ok(()) => eprintln!("SecretProxyTA: connection handled OK"),
+                    Err(e) => eprintln!("SecretProxyTA: connection error: {e}"),
                 }
             }
             Err(e) => eprintln!("SecretProxyTA: accept error: {e}"),

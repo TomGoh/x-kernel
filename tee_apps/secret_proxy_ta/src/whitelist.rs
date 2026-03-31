@@ -3,6 +3,8 @@ use std::path::PathBuf;
 
 const DEFAULT_ENTRIES: &[&str] = &[
     "https://api.minimax.chat/",
+    "https://api.minimaxi.com/",
+    "https://api.minimax.io/",
     "https://api.moonshot.cn/",
 ];
 

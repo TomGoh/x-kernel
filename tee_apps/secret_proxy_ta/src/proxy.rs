@@ -39,12 +39,18 @@ pub fn prepare_proxy_request(
         }
     };
 
-    // 3. Inject Authorization header
+    // 3. Inject API key header — format depends on provider.
+    //    Anthropic-compatible endpoints use "x-api-key: <key>".
+    //    OpenAI-style endpoints use "Authorization: Bearer <key>".
     let mut headers = req.headers;
-    headers.insert(
-        "Authorization".into(),
-        format!("Bearer {}", slot.key),
-    );
+    match slot.provider.as_str() {
+        "anthropic" | "minimax-anthropic" => {
+            headers.insert("x-api-key".into(), slot.key.clone());
+        }
+        _ => {
+            headers.insert("Authorization".into(), format!("Bearer {}", slot.key));
+        }
+    }
 
     Ok(PreparedRequest {
         method: req.method,
