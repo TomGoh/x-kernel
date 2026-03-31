@@ -4,10 +4,13 @@ mod http_parser;
 mod key_store;
 mod protocol;
 mod proxy;
-#[cfg(not(feature = "direct-http"))]
+#[cfg(not(any(feature = "direct-http", feature = "vsock-forwarder")))]
+mod relay;
+#[cfg(feature = "vsock-forwarder")]
 mod tls_diag;
-#[cfg(not(feature = "direct-http"))]
+#[cfg(feature = "vsock-forwarder")]
 mod tls_proxy;
+#[cfg(feature = "vsock-forwarder")]
 mod vsock;
 mod whitelist;
 #[allow(dead_code)]
@@ -36,6 +39,7 @@ const CMD_PROVISION_KEY:   u32 = 0x0002;
 const CMD_REMOVE_KEY:      u32 = 0x0003;
 const CMD_LIST_SLOTS:      u32 = 0x0004;
 const CMD_ADD_WHITELIST:   u32 = 0x0005;
+const CMD_RELAY_DATA:      u32 = 0x0006;
 
 // ---------------------------------------------------------------------------
 // TEE result / business codes
@@ -45,6 +49,9 @@ const TEE_SUCCESS:             u32 = 0x0000_0000;
 const TEE_ERROR_NOT_SUPPORTED: u32 = 0xFFFF_000A;
 
 const BIZ_SUCCESS:          u32 = 0x900D;
+const BIZ_RELAY_START:      u32 = 0x9001;
+const BIZ_RELAY_CONTINUE:   u32 = 0x9002;
+const BIZ_RELAY_DONE:       u32 = 0x9003;
 const BIZ_ERR_BAD_JSON:     u32 = 0xE001;
 const BIZ_ERR_KEY_NOT_FOUND: u32 = 0xE004;
 const BIZ_ERR_FORBIDDEN:    u32 = 0xE005;
@@ -167,6 +174,10 @@ fn main() {
     let wl_persistence = Box::new(whitelist::FileWhitelistPersistence::from_env_or_default());
     let mut whitelist = Whitelist::with_persistence(wl_persistence);
 
+    // Active relay session (spans multiple TEEC InvokeCommand calls)
+    #[cfg(not(any(feature = "direct-http", feature = "vsock-forwarder")))]
+    let mut active_relay: Option<relay::RelaySession> = None;
+
     // Bind Unix socket for teec_cc_bridge → TA communication
     let _ = std::fs::remove_file(SOCKET_PATH);
     let listener = UnixListener::bind(SOCKET_PATH).unwrap_or_else(|e| {
@@ -178,7 +189,12 @@ fn main() {
     for stream in listener.incoming() {
         match stream {
             Ok(mut conn) => {
-                if let Err(e) = handle_connection(&mut conn, &mut key_store, &mut whitelist) {
+                #[cfg(not(any(feature = "direct-http", feature = "vsock-forwarder")))]
+                let result = handle_connection(&mut conn, &mut key_store, &mut whitelist, &mut active_relay);
+                #[cfg(any(feature = "direct-http", feature = "vsock-forwarder"))]
+                let result = handle_connection(&mut conn, &mut key_store, &mut whitelist);
+
+                if let Err(e) = result {
                     eprintln!("SecretProxyTA: connection error: {e}");
                 }
             }
@@ -191,6 +207,23 @@ fn main() {
 // Connection handler: read bincode TeeRequest, dispatch, write TeeResponse
 // ---------------------------------------------------------------------------
 
+#[cfg(not(any(feature = "direct-http", feature = "vsock-forwarder")))]
+fn handle_connection(
+    conn: &mut UnixStream,
+    key_store: &mut KeyStore,
+    whitelist: &mut Whitelist,
+    active_relay: &mut Option<relay::RelaySession>,
+) -> std::io::Result<()> {
+    let req = read_request(conn)?;
+    let resp = dispatch(req, key_store, whitelist, active_relay);
+    let out = bincode::encode_to_vec(resp, config::standard())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    conn.write_all(&out)?;
+    conn.flush()?;
+    Ok(())
+}
+
+#[cfg(any(feature = "direct-http", feature = "vsock-forwarder"))]
 fn handle_connection(
     conn: &mut UnixStream,
     key_store: &mut KeyStore,
@@ -220,6 +253,54 @@ fn read_request(conn: &mut UnixStream) -> std::io::Result<TeeRequest> {
 // GP TEE command dispatch
 // ---------------------------------------------------------------------------
 
+#[cfg(not(any(feature = "direct-http", feature = "vsock-forwarder")))]
+fn dispatch(
+    req: TeeRequest,
+    key_store: &mut KeyStore,
+    whitelist: &mut Whitelist,
+    active_relay: &mut Option<relay::RelaySession>,
+) -> TeeResponse {
+    match req {
+        TeeRequest::OpenSession { uuid, .. } => {
+            println!("SecretProxyTA: OpenSession uuid={uuid}");
+            TeeResponse::OpenSession { session_id: 1, result: TEE_SUCCESS }
+        }
+
+        TeeRequest::CloseSession { session_id } => {
+            println!("SecretProxyTA: CloseSession session_id={session_id}");
+            *active_relay = None; // clean up any abandoned relay
+            TeeResponse::CloseSession { result: TEE_SUCCESS }
+        }
+
+        TeeRequest::RequestCancellation { session_id } => {
+            println!("SecretProxyTA: RequestCancellation session_id={session_id}");
+            TeeResponse::RequestCancellation { result: TEE_SUCCESS }
+        }
+
+        TeeRequest::Panic { panic_code } => {
+            eprintln!("SecretProxyTA: Panic request code={panic_code}");
+            TeeResponse::CloseSession { result: TEE_ERROR_NOT_SUPPORTED }
+        }
+
+        TeeRequest::InvokeCommand { cmd_id, params, .. } => {
+            println!("SecretProxyTA: InvokeCommand cmd_id=0x{cmd_id:04x}");
+            match cmd_id {
+                CMD_PROXY_REQUEST  => invoke_proxy_relay(params, key_store, whitelist, active_relay),
+                CMD_RELAY_DATA     => invoke_relay_data(params, active_relay),
+                CMD_PROVISION_KEY  => invoke_provision_key(params, key_store),
+                CMD_REMOVE_KEY     => invoke_remove_key(params, key_store),
+                CMD_LIST_SLOTS     => invoke_list_slots(key_store),
+                CMD_ADD_WHITELIST  => invoke_add_whitelist(params, whitelist),
+                _ => TeeResponse::InvokeCommand {
+                    params: Parameters::default(),
+                    result: TEE_ERROR_NOT_SUPPORTED,
+                },
+            }
+        }
+    }
+}
+
+#[cfg(any(feature = "direct-http", feature = "vsock-forwarder"))]
 fn dispatch(
     req: TeeRequest,
     key_store: &mut KeyStore,
@@ -264,12 +345,158 @@ fn dispatch(
 }
 
 // ---------------------------------------------------------------------------
-// CMD_PROXY_REQUEST (0x0001)
+// CMD_PROXY_REQUEST (0x0001) — relay mode (default)
+//   Initiates a TLS relay session.  Returns the target host:port and initial
+//   TLS bytes (ClientHello) for the CA to send.  The CA then enters a relay
+//   loop using CMD_RELAY_DATA.
+//
+//   params[0] MemrefInput  — JSON ProxyRequest (CA → TA)
+//   params[1] ValueOutput  — {a: BIZ_RELAY_START, b: 0} or error biz code
+//   params[2] MemrefOutput — target "host:port" (on RELAY_START)
+//   params[3] MemrefOutput — initial TLS bytes (on RELAY_START)
+// ---------------------------------------------------------------------------
+
+#[cfg(not(any(feature = "direct-http", feature = "vsock-forwarder")))]
+fn invoke_proxy_relay(
+    params: Parameters,
+    key_store: &mut KeyStore,
+    whitelist: &mut Whitelist,
+    active_relay: &mut Option<relay::RelaySession>,
+) -> TeeResponse {
+    use protocol::ProxyRequest;
+
+    let payload = &params.0.raw.data;
+    let req: ProxyRequest = match serde_json::from_slice(payload) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("SecretProxyTA: CMD_PROXY_REQUEST bad JSON: {e}");
+            return make_value_response(BIZ_ERR_BAD_JSON, 0);
+        }
+    };
+
+    println!("SecretProxyTA: Proxy (relay) → {}", req.endpoint_url);
+
+    // Validate and prepare (whitelist check, key injection)
+    let prepared = match proxy::prepare_proxy_request(req, key_store, whitelist) {
+        Ok(p) => p,
+        Err(protocol::ServerMessage::Error { code, .. }) => {
+            let biz = match code {
+                403 => BIZ_ERR_FORBIDDEN,
+                404 => BIZ_ERR_KEY_NOT_FOUND,
+                _ => BIZ_ERR_UNKNOWN,
+            };
+            return make_value_response(biz, code);
+        }
+        Err(_) => return make_value_response(BIZ_ERR_UNKNOWN, 0),
+    };
+
+    // Create relay session (TLS ClientHello)
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        relay::RelaySession::new(
+            &prepared.method,
+            &prepared.url,
+            &prepared.headers,
+            &prepared.body,
+        )
+    }));
+
+    match result {
+        Ok(Ok((session, target, initial_tls))) => {
+            *active_relay = Some(session);
+
+            // params[0] is occupied by MemrefInput (request JSON)
+            // Use params[2] for target and params[3] for TLS bytes
+            let mut out = Parameters::default();
+            out.1.param_type = ParamType::ValueOutput;
+            out.1.raw.value = Value { a: BIZ_RELAY_START, b: 0 };
+            out.2.param_type = ParamType::MemrefOutput;
+            out.2.raw.data = target.into_bytes();
+            out.3.param_type = ParamType::MemrefOutput;
+            out.3.raw.data = initial_tls;
+            TeeResponse::InvokeCommand { params: out, result: TEE_SUCCESS }
+        }
+        Ok(Err((code, msg))) => {
+            eprintln!("SecretProxyTA: relay session init failed: {msg}");
+            make_value_response(BIZ_ERR_TRANSPORT, code)
+        }
+        Err(panic_info) => {
+            eprintln!("SecretProxyTA: {}", format_panic_message(&panic_info));
+            make_value_response(BIZ_ERR_TRANSPORT, 502)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CMD_RELAY_DATA (0x0006)
+//   params[0] MemrefInput  — bytes received from TCP server (empty = EOF)
+//   params[1] ValueOutput  — {a: BIZ_RELAY_CONTINUE|DONE|ERR, b: http_status}
+//   params[2] MemrefOutput — TLS bytes to send (CONTINUE) or ProxyResponse JSON (DONE)
+// ---------------------------------------------------------------------------
+
+#[cfg(not(any(feature = "direct-http", feature = "vsock-forwarder")))]
+fn invoke_relay_data(
+    params: Parameters,
+    active_relay: &mut Option<relay::RelaySession>,
+) -> TeeResponse {
+    let session = match active_relay.as_mut() {
+        Some(s) => s,
+        None => {
+            eprintln!("SecretProxyTA: CMD_RELAY_DATA with no active relay session");
+            return make_value_response(BIZ_ERR_TRANSPORT, 0);
+        }
+    };
+
+    let server_data = &params.0.raw.data;
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        session.process_relay(server_data)
+    }));
+
+    match result {
+        Ok(relay::RelayResult::Continue { tls_bytes_to_send }) => {
+            let mut out = Parameters::default();
+            out.1.param_type = ParamType::ValueOutput;
+            out.1.raw.value = Value { a: BIZ_RELAY_CONTINUE, b: 0 };
+            out.2.param_type = ParamType::MemrefOutput;
+            out.2.raw.data = tls_bytes_to_send;
+            TeeResponse::InvokeCommand { params: out, result: TEE_SUCCESS }
+        }
+        Ok(relay::RelayResult::Done { response, tls_bytes_to_send }) => {
+            let status = response.status;
+            let json = serde_json::to_vec(&response).unwrap_or_default();
+            *active_relay = None; // session complete
+
+            let mut out = Parameters::default();
+            out.1.param_type = ParamType::ValueOutput;
+            out.1.raw.value = Value { a: BIZ_RELAY_DONE, b: u32::from(status) };
+            out.2.param_type = ParamType::MemrefOutput;
+            out.2.raw.data = json;
+            // params[3]: any final TLS bytes (e.g. close_notify) the CA should send
+            out.3.param_type = ParamType::MemrefOutput;
+            out.3.raw.data = tls_bytes_to_send;
+            TeeResponse::InvokeCommand { params: out, result: TEE_SUCCESS }
+        }
+        Ok(relay::RelayResult::Error { code, message }) => {
+            eprintln!("SecretProxyTA: relay error: {message}");
+            *active_relay = None;
+            make_value_response(BIZ_ERR_TRANSPORT, code)
+        }
+        Err(panic_info) => {
+            eprintln!("SecretProxyTA: {}", format_panic_message(&panic_info));
+            *active_relay = None;
+            make_value_response(BIZ_ERR_TRANSPORT, 502)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CMD_PROXY_REQUEST (0x0001) — legacy vsock-forwarder / direct-http mode
 //   params[0] MemrefInput  — JSON ProxyRequest
 //   params[1] ValueOutput  — {a: biz_code, b: http_status_or_error_code}
 //   params[2] MemrefOutput — JSON ProxyResponse (only on BIZ_SUCCESS)
 // ---------------------------------------------------------------------------
 
+#[cfg(any(feature = "direct-http", feature = "vsock-forwarder"))]
 fn invoke_proxy(
     params: Parameters,
     key_store: &mut KeyStore,
@@ -403,6 +630,16 @@ fn invoke_add_whitelist(params: Parameters, whitelist: &mut Whitelist) -> TeeRes
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+fn format_panic_message(panic_info: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = panic_info.downcast_ref::<&str>() {
+        format!("TLS panic: {s}")
+    } else if let Some(s) = panic_info.downcast_ref::<String>() {
+        format!("TLS panic: {s}")
+    } else {
+        "TLS panic: unknown cause".to_string()
+    }
+}
 
 fn make_value_response(biz_code: u32, detail: u32) -> TeeResponse {
     let mut out = Parameters::default();

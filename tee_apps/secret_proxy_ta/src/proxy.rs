@@ -4,6 +4,56 @@ use crate::key_store::KeyStore;
 use crate::protocol::{HttpMethod, ProxyRequest, ProxyResponse, ServerMessage};
 use crate::whitelist::Whitelist;
 
+/// Validated and prepared proxy request data, ready for execution.
+pub struct PreparedRequest {
+    pub method: HttpMethod,
+    pub url: String,
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+/// Validate a proxy request (whitelist + key lookup) and inject the
+/// Authorization header.  Returns prepared data without executing the
+/// HTTP call — the caller decides how to execute (relay, vsock, ureq).
+pub fn prepare_proxy_request(
+    req: ProxyRequest,
+    keys: &KeyStore,
+    whitelist: &Whitelist,
+) -> Result<PreparedRequest, ServerMessage> {
+    // 1. Whitelist check
+    if !whitelist.is_allowed(&req.endpoint_url) {
+        return Err(ServerMessage::Error {
+            code: 403,
+            message: format!("endpoint not in whitelist: {}", req.endpoint_url),
+        });
+    }
+
+    // 2. Key lookup
+    let slot = match keys.get(req.key_id) {
+        Some(s) => s,
+        None => {
+            return Err(ServerMessage::Error {
+                code: 404,
+                message: format!("key slot {} not found", req.key_id),
+            });
+        }
+    };
+
+    // 3. Inject Authorization header
+    let mut headers = req.headers;
+    headers.insert(
+        "Authorization".into(),
+        format!("Bearer {}", slot.key),
+    );
+
+    Ok(PreparedRequest {
+        method: req.method,
+        url: req.endpoint_url,
+        headers,
+        body: req.body,
+    })
+}
+
 /// Public entry point — uses ureq for direct HTTP (host testing).
 #[cfg(feature = "direct-http")]
 pub fn handle_proxy(
@@ -14,8 +64,8 @@ pub fn handle_proxy(
     handle_proxy_with(req, keys, whitelist, execute_request_ureq)
 }
 
-/// Public entry point — uses TLS-over-vsock via forwarder (TEE mode).
-#[cfg(not(feature = "direct-http"))]
+/// Public entry point — uses TLS-over-vsock via forwarder (legacy vsock-forwarder mode).
+#[cfg(all(feature = "vsock-forwarder", not(feature = "direct-http")))]
 pub fn handle_proxy(
     req: ProxyRequest,
     keys: &KeyStore,
@@ -34,36 +84,14 @@ pub fn handle_proxy_with<F>(
 where
     F: FnOnce(&HttpMethod, &str, &HashMap<String, String>, &[u8]) -> Result<ProxyResponse, (u32, String)>,
 {
-    // 1. Whitelist check
-    if !whitelist.is_allowed(&req.endpoint_url) {
-        return ServerMessage::Error {
-            code: 403,
-            message: format!("endpoint not in whitelist: {}", req.endpoint_url),
-        };
-    }
-
-    // 2. Key lookup
-    let slot = match keys.get(req.key_id) {
-        Some(s) => s,
-        None => {
-            return ServerMessage::Error {
-                code: 404,
-                message: format!("key slot {} not found", req.key_id),
-            };
+    match prepare_proxy_request(req, keys, whitelist) {
+        Ok(prepared) => {
+            match executor(&prepared.method, &prepared.url, &prepared.headers, &prepared.body) {
+                Ok(response) => ServerMessage::ProxyResponse(response),
+                Err((code, message)) => ServerMessage::Error { code, message },
+            }
         }
-    };
-
-    // 3. Inject Authorization header
-    let mut headers = req.headers;
-    headers.insert(
-        "Authorization".into(),
-        format!("Bearer {}", slot.key),
-    );
-
-    // 4. Execute HTTP request via injected executor
-    match executor(&req.method, &req.endpoint_url, &headers, &req.body) {
-        Ok(response) => ServerMessage::ProxyResponse(response),
-        Err((code, message)) => ServerMessage::Error { code, message },
+        Err(err) => err,
     }
 }
 
