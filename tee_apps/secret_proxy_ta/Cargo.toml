@@ -5,9 +5,10 @@ edition = "2021"
 license = "Apache-2.0"
 
 [features]
-default = ["tee"]              # TEE Trusted Storage enabled by default
-direct-http = ["ureq"]        # Host testing: cargo build --features direct-http
+default = ["tee"]              # TEE Trusted Storage + relay mode (no vsock forwarder)
+direct-http = ["ureq"]         # Host testing: cargo build --features direct-http
 tee = ["rust-libutee"]
+vsock-forwarder = []           # Legacy: use standalone tls_forwarder via vsock:5001
 
 [dependencies]
 bincode = { version = "2", features = ["derive"] }

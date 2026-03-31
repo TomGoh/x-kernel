@@ -1,0 +1,422 @@
+//! TLS relay state machine for TEEC-multiplexed HTTPS proxying.
+//!
+//! Instead of the TA opening a direct vsock connection to a TLS forwarder,
+//! this module drives rustls as a pure byte-in/byte-out state machine.
+//! The CA handles all TCP I/O, feeding ciphertext to the TA via TEEC
+//! round-trips and relaying ciphertext back to the external API server.
+//!
+//! Security: the CA only sees TLS ciphertext — the API key (injected as
+//! an Authorization header) is encrypted inside the TEE before leaving.
+
+use std::collections::HashMap;
+use std::io::{Cursor, Read, Write};
+use std::sync::Arc;
+
+use rustls::pki_types::ServerName;
+use rustls::ClientConnection;
+
+use crate::http_builder::{build_http_request, parse_url};
+use crate::http_parser::parse_http_response;
+use crate::protocol::{HttpMethod, ProxyResponse};
+
+/// Result of a single relay round-trip.
+pub enum RelayResult {
+    /// More data needed — send `tls_bytes_to_send` to the server, read
+    /// the response, and call `process_relay` again.
+    Continue {
+        tls_bytes_to_send: Vec<u8>,
+    },
+    /// Relay complete — the full HTTP response has been received and parsed.
+    /// `tls_bytes_to_send` may contain final TLS data (e.g. close_notify).
+    Done {
+        response: ProxyResponse,
+        tls_bytes_to_send: Vec<u8>,
+    },
+    /// Unrecoverable error during TLS or HTTP processing.
+    Error {
+        code: u32,
+        message: String,
+    },
+}
+
+/// Persistent state for a TLS relay session that spans multiple TEEC calls.
+pub struct RelaySession {
+    tls_conn: ClientConnection,
+    http_request: Vec<u8>,
+    request_sent: bool,
+    /// Accumulated raw HTTP response (headers + body).
+    response_buf: Vec<u8>,
+    headers_complete: bool,
+    content_length: Option<usize>,
+    is_chunked: bool,
+    body_bytes_received: usize,
+}
+
+fn method_str(m: &HttpMethod) -> &'static str {
+    match m {
+        HttpMethod::Get => "GET",
+        HttpMethod::Post => "POST",
+        HttpMethod::Put => "PUT",
+        HttpMethod::Delete => "DELETE",
+        HttpMethod::Patch => "PATCH",
+    }
+}
+
+impl RelaySession {
+    /// Create a new relay session.
+    ///
+    /// Returns `(session, target_host_port, initial_tls_bytes)`.
+    /// The initial TLS bytes contain the ClientHello and must be sent to the
+    /// target server by the CA.
+    pub fn new(
+        method: &HttpMethod,
+        url: &str,
+        headers: &HashMap<String, String>,
+        body: &[u8],
+    ) -> Result<(Self, String, Vec<u8>), (u32, String)> {
+        let parsed = parse_url(url);
+        let target = format!("{}:{}", parsed.host, parsed.port);
+
+        // Configure rustls with Mozilla root certificates
+        let root_store = rustls::RootCertStore::from_iter(
+            webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+        );
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        let server_name = ServerName::try_from(parsed.host.clone())
+            .map_err(|e| (502u32, format!("invalid server name '{}': {e}", parsed.host)))?;
+
+        let mut tls_conn = ClientConnection::new(Arc::new(config), server_name)
+            .map_err(|e| (502u32, format!("TLS connection init failed: {e}")))?;
+
+        // Build the HTTP request to send after TLS handshake completes
+        let http_request = build_http_request(method_str(method), url, headers, body);
+
+        // Extract initial TLS bytes (ClientHello)
+        let mut initial_bytes = Vec::new();
+        tls_conn
+            .write_tls(&mut initial_bytes)
+            .map_err(|e| (502u32, format!("TLS write_tls failed: {e}")))?;
+
+        eprintln!("relay: created session for {target} ({} bytes ClientHello)", initial_bytes.len());
+
+        let session = Self {
+            tls_conn,
+            http_request,
+            request_sent: false,
+            response_buf: Vec::with_capacity(4096),
+            headers_complete: false,
+            content_length: None,
+            is_chunked: false,
+            body_bytes_received: 0,
+        };
+
+        Ok((session, target, initial_bytes))
+    }
+
+    /// Process one relay round-trip.
+    ///
+    /// `server_data` is ciphertext received from the TCP server by the CA.
+    /// An empty slice signals that the server has closed the connection (EOF).
+    pub fn process_relay(&mut self, server_data: &[u8]) -> RelayResult {
+        let is_eof = server_data.is_empty();
+
+        // 1. Feed server ciphertext to rustls
+        if !is_eof {
+            let mut cursor = Cursor::new(server_data);
+            if let Err(e) = self.tls_conn.read_tls(&mut cursor) {
+                return RelayResult::Error {
+                    code: 502,
+                    message: format!("TLS read_tls failed: {e}"),
+                };
+            }
+        }
+
+        // 2. Process received TLS records → decrypts into plaintext buffer
+        match self.tls_conn.process_new_packets() {
+            Ok(_) => {}
+            Err(e) => {
+                return RelayResult::Error {
+                    code: 502,
+                    message: format!("TLS process_new_packets failed: {e}"),
+                };
+            }
+        }
+
+        // 3. If handshake complete and request not yet sent, write the HTTP request
+        if !self.tls_conn.is_handshaking() && !self.request_sent {
+            eprintln!("relay: handshake complete, sending HTTP request ({} bytes)", self.http_request.len());
+            if let Err(e) = self.tls_conn.writer().write_all(&self.http_request) {
+                return RelayResult::Error {
+                    code: 502,
+                    message: format!("TLS write HTTP request failed: {e}"),
+                };
+            }
+            self.request_sent = true;
+        }
+
+        // 4. Read any available decrypted application data (HTTP response)
+        if self.request_sent {
+            let mut buf = [0u8; 16384];
+            loop {
+                match self.tls_conn.reader().read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        self.accumulate_response(&buf[..n]);
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                    Err(e) => {
+                        return RelayResult::Error {
+                            code: 502,
+                            message: format!("TLS reader failed: {e}"),
+                        };
+                    }
+                }
+            }
+        }
+
+        // 5. Extract outgoing TLS bytes BEFORE checking completeness.
+        //    This ensures encrypted request bytes (written in step 3) are never
+        //    lost, even if the response happens to be complete in the same round.
+        let mut tls_out = Vec::new();
+        if let Err(e) = self.tls_conn.write_tls(&mut tls_out) {
+            return RelayResult::Error {
+                code: 502,
+                message: format!("TLS write_tls failed: {e}"),
+            };
+        }
+
+        // 6. Check if the HTTP response is complete
+        if self.is_response_complete(is_eof) {
+            eprintln!("relay: response complete ({} bytes)", self.response_buf.len());
+            return match parse_http_response(&self.response_buf) {
+                Ok(response) => RelayResult::Done {
+                    response,
+                    tls_bytes_to_send: tls_out,
+                },
+                Err(e) => RelayResult::Error {
+                    code: 502,
+                    message: format!("HTTP response parse failed: {e}"),
+                },
+            };
+        }
+
+        RelayResult::Continue {
+            tls_bytes_to_send: tls_out,
+        }
+    }
+
+    /// Accumulate raw HTTP response bytes (headers + body).
+    fn accumulate_response(&mut self, data: &[u8]) {
+        self.response_buf.extend_from_slice(data);
+
+        if !self.headers_complete {
+            // Look for \r\n\r\n boundary
+            if let Some(pos) = self.response_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                self.headers_complete = true;
+                let header_section = &self.response_buf[..pos];
+                let header_str = String::from_utf8_lossy(header_section);
+
+                // Extract Content-Length and Transfer-Encoding
+                for line in header_str.lines() {
+                    let lower = line.to_lowercase();
+                    if lower.starts_with("content-length:") {
+                        self.content_length = lower
+                            .trim_start_matches("content-length:")
+                            .trim()
+                            .parse::<usize>()
+                            .ok();
+                    } else if lower.starts_with("transfer-encoding:") {
+                        let val = lower.trim_start_matches("transfer-encoding:").trim();
+                        if val.contains("chunked") {
+                            self.is_chunked = true;
+                        }
+                    }
+                }
+
+                // Body starts after \r\n\r\n
+                self.body_bytes_received = self.response_buf.len() - (pos + 4);
+
+                eprintln!(
+                    "relay: headers complete, content-length={:?}, chunked={}, body so far={}",
+                    self.content_length, self.is_chunked, self.body_bytes_received
+                );
+            }
+        } else {
+            self.body_bytes_received += data.len();
+        }
+    }
+
+    /// Check whether the full HTTP response has been received.
+    fn is_response_complete(&self, is_eof: bool) -> bool {
+        if !self.headers_complete {
+            return false;
+        }
+        if let Some(cl) = self.content_length {
+            // Known length: complete when we have enough body bytes
+            self.body_bytes_received >= cl
+        } else if self.is_chunked {
+            // Chunked encoding: complete when the final "0\r\n\r\n" terminator
+            // appears in the body portion of the response buffer
+            self.response_buf.windows(5).any(|w| w == b"0\r\n\r\n")
+        } else {
+            // No Content-Length and not chunked: complete when server closes (EOF)
+            is_eof
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpStream;
+
+    /// Simulate the CA relay loop: drive a RelaySession over a real TCP
+    /// connection.  This is exactly what `relay_loop` in the CA does, minus
+    /// the TEEC serialization layer.
+    fn run_relay_loop(
+        method: &HttpMethod,
+        url: &str,
+        headers: &HashMap<String, String>,
+        body: &[u8],
+    ) -> Result<ProxyResponse, String> {
+        let (mut session, target, initial_tls) =
+            RelaySession::new(method, url, headers, body)
+                .map_err(|(_, msg)| msg)?;
+
+        let mut tcp = TcpStream::connect(&target)
+            .map_err(|e| format!("TCP connect to {target}: {e}"))?;
+        tcp.set_read_timeout(Some(std::time::Duration::from_secs(30)))
+            .map_err(|e| format!("set_read_timeout: {e}"))?;
+
+        // Send initial TLS bytes (ClientHello)
+        use std::io::Write as _;
+        tcp.write_all(&initial_tls)
+            .map_err(|e| format!("TCP write ClientHello: {e}"))?;
+
+        let mut read_buf = vec![0u8; 65536];
+        let mut saw_eof = false;
+
+        for round in 1..=50 {
+            use std::io::Read as _;
+            let n = tcp.read(&mut read_buf).map_err(|e| format!("TCP read: {e}"))?;
+
+            if n == 0 {
+                if saw_eof {
+                    return Err("server closed before relay completed".into());
+                }
+                saw_eof = true;
+            } else {
+                saw_eof = false;
+            }
+
+            eprintln!("  test relay round {round}: server→ {n} bytes{}", if n == 0 { " (EOF)" } else { "" });
+
+            match session.process_relay(&read_buf[..n]) {
+                RelayResult::Continue { tls_bytes_to_send } => {
+                    if !tls_bytes_to_send.is_empty() {
+                        tcp.write_all(&tls_bytes_to_send)
+                            .map_err(|e| format!("TCP write: {e}"))?;
+                        eprintln!("  test relay round {round}: →server {} bytes", tls_bytes_to_send.len());
+                    }
+                }
+                RelayResult::Done { response, tls_bytes_to_send } => {
+                    if !tls_bytes_to_send.is_empty() {
+                        let _ = tcp.write_all(&tls_bytes_to_send);
+                    }
+                    eprintln!("  test relay done in round {round}: HTTP {}", response.status);
+                    return Ok(response);
+                }
+                RelayResult::Error { code, message } => {
+                    return Err(format!("relay error (code={code}): {message}"));
+                }
+            }
+        }
+
+        Err("relay did not complete within 50 rounds".into())
+    }
+
+    #[test]
+    fn relay_session_creates_nonempty_client_hello() {
+        let headers = HashMap::from([("Content-Type".into(), "application/json".into())]);
+        let (_, target, initial_tls) =
+            RelaySession::new(&HttpMethod::Get, "https://example.com/test", &headers, b"")
+                .expect("session creation should succeed");
+        assert_eq!(target, "example.com:443");
+        assert!(!initial_tls.is_empty(), "ClientHello should be non-empty");
+        // TLS record starts with 0x16 (handshake content type)
+        assert_eq!(initial_tls[0], 0x16, "should start with TLS handshake record type");
+    }
+
+    /// Test the full relay state machine against a real HTTPS server.
+    /// Uses httpbin.org which requires no API key.
+    #[test]
+    #[ignore] // requires network access
+    fn relay_e2e_httpbin_get() {
+        let headers = HashMap::from([
+            ("Accept".into(), "application/json".into()),
+        ]);
+        let resp = run_relay_loop(
+            &HttpMethod::Get,
+            "https://httpbin.org/get",
+            &headers,
+            b"",
+        )
+        .expect("relay loop should succeed");
+
+        assert_eq!(resp.status, 200);
+        let body = std::str::from_utf8(&resp.body).expect("body should be UTF-8");
+        eprintln!("httpbin response body:\n{body}");
+        assert!(body.contains("\"url\""), "httpbin /get should return url field");
+    }
+
+    /// Test the full relay with a POST request to minimax.
+    /// Requires the minimax API key from keys.json.
+    #[test]
+    #[ignore] // requires network + valid API key
+    fn relay_e2e_minimax_chat() {
+        // Load key from keys.json (same path the TA uses at build time)
+        let keys_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("keys.json");
+        let keys_content = std::fs::read_to_string(&keys_path)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", keys_path.display()));
+        let keys: HashMap<String, serde_json::Value> =
+            serde_json::from_str(&keys_content).expect("keys.json parse failed");
+        let api_key = keys["0"]["key"].as_str().expect("slot 0 key missing");
+
+        // Simulate what prepare_proxy_request does: inject Authorization header
+        let mut headers = HashMap::new();
+        headers.insert("Content-Type".into(), "application/json".into());
+        headers.insert("Authorization".into(), format!("Bearer {api_key}"));
+
+        let body = serde_json::json!({
+            "model": "MiniMax-Text-01",
+            "messages": [
+                {"role": "user", "content": "respond with exactly: hello from TEE relay"}
+            ],
+            "max_tokens": 32
+        });
+        let body_bytes = serde_json::to_vec(&body).unwrap();
+
+        let resp = run_relay_loop(
+            &HttpMethod::Post,
+            "https://api.minimax.chat/v1/text/chatcompletion_v2",
+            &headers,
+            &body_bytes,
+        )
+        .expect("relay loop should succeed");
+
+        eprintln!("minimax HTTP status: {}", resp.status);
+        let body_str = std::str::from_utf8(&resp.body).unwrap_or("<binary>");
+        eprintln!("minimax response body:\n{body_str}");
+
+        // The API should return 200 with a valid key, or 401/400 otherwise
+        // Either way, getting a parseable HTTP response proves the relay works
+        assert!(
+            resp.status == 200 || resp.status == 401 || resp.status == 400,
+            "expected HTTP 200/401/400, got {}",
+            resp.status
+        );
+    }
+}
