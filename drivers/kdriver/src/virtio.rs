@@ -206,7 +206,7 @@ unsafe impl VirtIoHal for VirtIoHalImpl {
                 let ptr = dma_info.cpu_addr;
                 #[cfg(feature = "crosvm")]
                 {
-                    dma_share(paddr, pages * PAGE_SIZE);
+                    dma_share(paddr as usize, pages * PAGE_SIZE);
                 }
                 // bus_addr is the physical address for DMA
                 (paddr, ptr)
@@ -235,7 +235,7 @@ unsafe impl VirtIoHal for VirtIoHalImpl {
         unsafe { kdma::deallocate_dma_memory(dma_info, layout) };
         #[cfg(feature = "crosvm")]
         {
-            dma_unshare(paddr, pages * 0x1000);
+            dma_unshare(paddr as usize, pages * 0x1000);
         }
         0
     }
@@ -336,7 +336,7 @@ unsafe impl VirtIoHal for VirtIoHalImpl {
             // For crosvm, call unshare_dma_buffer before freeing
             #[cfg(feature = "crosvm")]
             {
-                dma_unshare(paddr, aligned_size);
+                dma_unshare(paddr as usize, aligned_size as usize);
             }
 
             // Free the bounce buffer via kdma

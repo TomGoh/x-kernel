@@ -70,6 +70,7 @@ aarch64_crosvm_virt = [
     "dep:aarch64-crosvm-virt",
     "pci",
     "smp",
+    "tee",
     # auxilary features
     "kfeat/fs-times",
     "kapi/dev-log",
