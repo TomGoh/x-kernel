@@ -39,9 +39,12 @@ pub fn prepare_proxy_request(
         }
     };
 
+    // Resolve body first — prefer base64 encoding if available (smaller TEEC payload).
+    let body = req.resolve_body().map_err(|e| {
+        ServerMessage::Error { code: 400, message: format!("body decode error: {e}") }
+    })?;
+
     // 3. Inject API key header — format depends on provider.
-    //    Anthropic-compatible endpoints use "x-api-key: <key>".
-    //    OpenAI-style endpoints use "Authorization: Bearer <key>".
     let mut headers = req.headers;
     match slot.provider.as_str() {
         "anthropic" | "minimax-anthropic" => {
@@ -52,11 +55,14 @@ pub fn prepare_proxy_request(
         }
     }
 
+    let method = req.method;
+    let url = req.endpoint_url;
+
     Ok(PreparedRequest {
-        method: req.method,
-        url: req.endpoint_url,
+        method,
+        url,
         headers,
-        body: req.body,
+        body,
     })
 }
 

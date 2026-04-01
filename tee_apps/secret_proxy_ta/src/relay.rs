@@ -215,16 +215,42 @@ impl RelaySession {
             }
         }
 
-        // 3. If handshake complete and request not yet sent, write the HTTP request
+        // 3. If handshake complete and request not yet sent, write the HTTP request.
+        //    For large requests (>16KB), rustls' internal plaintext buffer fills up
+        //    and write_all fails.  We write in chunks, using write() (not write_all)
+        //    which returns the number of bytes accepted, then drain encrypted data
+        //    via write_tls to make room for the next chunk.
+        //    Accumulated TLS bytes are prepended to the output in step 6.
+        let mut early_tls_out = Vec::new();
         if !self.tls_conn.is_handshaking() && !self.request_sent {
             eprintln!("relay: handshake complete, sending HTTP request ({} bytes)", self.http_request.len());
-            if let Err(e) = self.tls_conn.writer().write_all(&self.http_request) {
-                return RelayResult::Error {
-                    code: 502,
-                    message: format!("TLS write HTTP request failed: {e}"),
-                };
+            let mut offset = 0;
+            while offset < self.http_request.len() {
+                let chunk = &self.http_request[offset..];
+                match self.tls_conn.writer().write(chunk) {
+                    Ok(0) => {
+                        // Writer full — drain TLS output and retry
+                        self.tls_conn.write_tls(&mut early_tls_out)
+                            .map_err(|e| RelayResult::Error {
+                                code: 502,
+                                message: format!("TLS drain failed: {e}"),
+                            }).ok();
+                    }
+                    Ok(n) => {
+                        offset += n;
+                        // Drain after each successful write to keep buffer low
+                        let _ = self.tls_conn.write_tls(&mut early_tls_out);
+                    }
+                    Err(e) => {
+                        return RelayResult::Error {
+                            code: 502,
+                            message: format!("TLS write request failed at {offset}/{}: {e}", self.http_request.len()),
+                        };
+                    }
+                }
             }
             self.request_sent = true;
+            eprintln!("relay: HTTP request encrypted, {} bytes TLS output", early_tls_out.len());
         }
 
         // 4. Read any available decrypted application data into a local buffer.
@@ -254,7 +280,8 @@ impl RelaySession {
         }
 
         // 6. Extract outgoing TLS bytes BEFORE checking completeness.
-        let mut tls_out = Vec::new();
+        //    Include any TLS bytes accumulated during chunked request writing (step 3).
+        let mut tls_out = early_tls_out;
         if let Err(e) = self.tls_conn.write_tls(&mut tls_out) {
             return RelayResult::Error {
                 code: 502,

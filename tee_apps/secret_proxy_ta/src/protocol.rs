@@ -29,13 +29,40 @@ pub enum ClientMessage {
     },
 }
 
+/// Proxy request from the CA.
+///
+/// The `body` field can be provided as either:
+/// - `body`: JSON integer array `[123, 34, ...]` (original format, ~3.6x size)
+/// - `body_base64`: base64-encoded string (compact, ~1.33x size)
+///
+/// If both are present, `body_base64` takes priority.
+/// The CA serve mode uses `body_base64` for large payloads to reduce
+/// the TEEC transport overhead (220KB → 82KB for a 61KB body).
 #[derive(Serialize, Deserialize, Debug)]
 pub struct ProxyRequest {
     pub key_id: u32,
     pub endpoint_url: String,
     pub method: HttpMethod,
     pub headers: HashMap<String, String>,
+    #[serde(default)]
     pub body: Vec<u8>,
+    #[serde(default)]
+    pub body_base64: Option<String>,
+}
+
+impl ProxyRequest {
+    /// Resolve the request body, preferring base64 encoding if available.
+    /// Returns the raw body bytes.
+    pub fn resolve_body(&self) -> Result<Vec<u8>, String> {
+        if let Some(ref b64) = self.body_base64 {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|e| format!("base64 decode failed: {e}"))
+        } else {
+            Ok(self.body.clone())
+        }
+    }
 }
 
 // --- TA → Client messages ---

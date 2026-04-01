@@ -26,7 +26,10 @@ use crate::{
     unix::{UnixAddr, UnixTransport, UnixTransportOps},
 };
 
-const STREAM_BUF_BYTES: usize = 64 * 1024;
+// Increased from 64KB to 512KB to support large TEEC payloads.
+// The teec_cc_bridge forwards ProxyRequest JSON (up to ~250KB for
+// OpenClaw's 60KB+ request bodies) through Unix sockets to the TA.
+const STREAM_BUF_BYTES: usize = 512 * 1024;
 
 fn new_ring_pair() -> (HeapProd<u8>, HeapCons<u8>) {
     let rb = HeapRb::new(STREAM_BUF_BYTES);
