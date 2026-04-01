@@ -3,6 +3,8 @@ use std::path::PathBuf;
 
 const DEFAULT_ENTRIES: &[&str] = &[
     "https://api.minimax.chat/",
+    "https://api.minimaxi.com/",
+    "https://api.minimax.io/",
     "https://api.moonshot.cn/",
 ];
 
@@ -196,7 +198,7 @@ mod tests {
         assert!(wl.is_allowed("https://api.moonshot.cn/v1"));
         // Has loaded custom
         assert!(wl.is_allowed("https://custom.api.io/v1"));
-        // Total = 2 defaults + 1 custom
-        assert_eq!(wl.entries.len(), 3);
+        // Total = 4 defaults + 1 custom
+        assert_eq!(wl.entries.len(), 5);
     }
 }

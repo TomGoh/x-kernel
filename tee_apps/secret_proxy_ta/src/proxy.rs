@@ -39,18 +39,30 @@ pub fn prepare_proxy_request(
         }
     };
 
-    // 3. Inject Authorization header
+    // Resolve body first — prefer base64 encoding if available (smaller TEEC payload).
+    let body = req.resolve_body().map_err(|e| {
+        ServerMessage::Error { code: 400, message: format!("body decode error: {e}") }
+    })?;
+
+    // 3. Inject API key header — format depends on provider.
     let mut headers = req.headers;
-    headers.insert(
-        "Authorization".into(),
-        format!("Bearer {}", slot.key),
-    );
+    match slot.provider.as_str() {
+        "anthropic" | "minimax-anthropic" => {
+            headers.insert("x-api-key".into(), slot.key.clone());
+        }
+        _ => {
+            headers.insert("Authorization".into(), format!("Bearer {}", slot.key));
+        }
+    }
+
+    let method = req.method;
+    let url = req.endpoint_url;
 
     Ok(PreparedRequest {
-        method: req.method,
-        url: req.endpoint_url,
+        method,
+        url,
         headers,
-        body: req.body,
+        body,
     })
 }
 

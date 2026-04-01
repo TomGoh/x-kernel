@@ -60,7 +60,7 @@ use virga::server::{ServerConfig, ServerManager};
 /// Vsock port the bridge listens on.  The CA's rust-libteec connects here.
 const VSOCK_PORT: u32 = 9999;
 /// Chunk size for the keepalive ACK protocol (must match rust-libteec client).
-const CHUNK_SIZE: u32 = 512;
+const CHUNK_SIZE: u32 = 4096;
 /// PSK derivation inputs — deterministic key shared between CA and bridge.
 const PKG: &str = "cc-utils";
 const KYLINOS: &str = "www.kylinos.cn";
@@ -347,23 +347,63 @@ fn forward_to_ta(req: TeeRequest, uuid_for_path: Option<&str>) -> std::io::Resul
         _ => return Err(std::io::Error::other("missing uuid for non-open request")),
     };
 
-    let mut sock = UnixStream::connect(path)?;
+    let mut sock = UnixStream::connect(&path)
+        .map_err(|e| {
+            error!("forward_to_ta: connect to {path} failed: {e}");
+            e
+        })?;
+    info!("forward_to_ta: connected to {path}");
     let payload = bincode::encode_to_vec(req, config::standard())
         .map_err(|e| std::io::Error::other(e.to_string()))?;
-    let len = (payload.len() as u32).to_ne_bytes();
-    sock.write_all(&len)?;
-    sock.write_all(&payload)?;
+    let len_val = payload.len();
+    let len = (len_val as u32).to_ne_bytes();
+    info!("forward_to_ta: writing {len_val} bytes payload to TA");
+    if let Err(e) = sock.write_all(&len) {
+        error!("forward_to_ta: write len ({} bytes) failed: {e}", len.len());
+        return Err(e);
+    }
+    if let Err(e) = sock.write_all(&payload) {
+        error!("forward_to_ta: write payload ({len_val} bytes) failed: {e}");
+        return Err(e);
+    }
+    info!("forward_to_ta: payload written successfully ({len_val} bytes)");
 
-    let mut buf = vec![0u8; 8192];
-    let n = sock.read(&mut buf)?;
-    if n == 0 {
+    // Read the TA's response, which may exceed 8KB for relay payloads.
+    // Read in a loop, attempting bincode decode after each chunk.
+    // Once a valid TeeResponse is decoded, return immediately (don't wait
+    // for EOF — the TA keeps the socket open for the connection lifetime).
+    let mut buf = Vec::with_capacity(64 * 1024);
+    let mut tmp = [0u8; 65536];
+    let mut read_count = 0u32;
+    loop {
+        let n = sock.read(&mut tmp)?;
+        read_count += 1;
+        if n == 0 {
+            info!("forward_to_ta: read EOF after {read_count} reads, {total} bytes total", total = buf.len());
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        info!("forward_to_ta: read #{read_count}: {n} bytes (total {})", buf.len());
+        if let Ok((resp, consumed)) = bincode::decode_from_slice::<TeeResponse, _>(&buf, config::standard()) {
+            info!("forward_to_ta: decoded response after {} bytes ({consumed} consumed)", buf.len());
+            return Ok(resp);
+        }
+        // Not decodable yet — need more data
+        debug!("forward_to_ta: partial read, need more data (have {} bytes)", buf.len());
+    }
+    if buf.is_empty() {
+        warn!("forward_to_ta: TA socket closed with empty response");
         return Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
             "ta socket closed",
         ));
     }
-    let (resp, _) = bincode::decode_from_slice::<TeeResponse, _>(&buf[..n], config::standard())
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    info!("forward_to_ta: attempting final decode on {} bytes (EOF)", buf.len());
+    let (resp, _) = bincode::decode_from_slice::<TeeResponse, _>(&buf, config::standard())
+        .map_err(|e| {
+            error!("forward_to_ta: decode failed on {} bytes: {e}", buf.len());
+            std::io::Error::other(format!("decode failed ({} bytes): {e}", buf.len()))
+        })?;
     Ok(resp)
 }
 
