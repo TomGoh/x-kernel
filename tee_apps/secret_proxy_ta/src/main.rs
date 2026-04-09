@@ -529,8 +529,10 @@ fn invoke_proxy_relay(
 ///    - Panic: caught and mapped to `BIZ_ERR_TRANSPORT`.  Session is cleared.
 ///
 /// # TEEC Parameters
-/// - `params[0]` MemrefInput:  ciphertext from TCP server (empty slice = EOF)
-/// - `params[1]` ValueOutput:  `{a: BIZ_RELAY_CONTINUE|STREAMING|DONE|ERR, b: detail}`
+/// - `params[0]` MemrefInput:  ciphertext from TCP server
+/// - `params[1]` ValueInOut:  **input** `a=1` iff upstream TCP reached EOF (`read`→0);
+///   **output** `{a: BIZ_RELAY_* , b: detail}`. Legacy ValueOutput CA: empty
+///   ciphertext buffer is treated as EOF (cannot represent pump-only empty).
 /// - `params[2]` MemrefOutput: content depends on status (see above)
 /// - `params[3]` MemrefOutput: outgoing TLS bytes (STREAMING/DONE)
 ///
@@ -551,8 +553,14 @@ fn invoke_relay_data(
 
     let server_data = &params.0.raw.data;
 
+    let tcp_eof = match params.1.param_type {
+        ParamType::ValueInout => params.1.raw.value.a != 0,
+        // Legacy CA: empty ciphertext buffer meant EOF (cannot represent pump-only empty).
+        _ => server_data.is_empty(),
+    };
+
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        session.process_relay(server_data)
+        session.process_relay(server_data, tcp_eof)
     }));
 
     match result {

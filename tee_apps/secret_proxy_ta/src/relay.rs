@@ -19,6 +19,12 @@ use crate::http_builder::{build_http_request, parse_url};
 use crate::http_parser::parse_http_response;
 use crate::protocol::{HttpMethod, ProxyResponse};
 
+/// Max plaintext bytes returned per `CMD_RELAY_DATA` in SSE streaming mode.
+/// The CA host uses a ~1 MiB TEEC output buffer; large single chunks can fail
+/// the invoke or panic in the bridge, surfacing as `BIZ_ERR_TRANSPORT` and a
+/// truncated UI reply.
+const MAX_STREAMING_PLAINTEXT_PER_ROUND: usize = 512 * 1024;
+
 /// Result of a single relay round-trip.
 pub enum RelayResult {
     /// More data needed — send `tls_bytes_to_send` to the server, read
@@ -61,6 +67,8 @@ pub struct RelaySession {
     is_streaming: bool,
     /// Whether we have already returned HTTP headers to the CA.
     headers_returned: bool,
+    /// Queued SSE body bytes not yet returned to the CA (after chunking).
+    streaming_plaintext_holdback: Vec<u8>,
 }
 
 /// Convert an [`HttpMethod`] enum variant to its HTTP/1.1 string representation.
@@ -142,6 +150,7 @@ impl RelaySession {
             body_bytes_received: 0,
             is_streaming: false,
             headers_returned: false,
+            streaming_plaintext_holdback: Vec::new(),
         };
 
         Ok((session, target, initial_bytes))
@@ -173,16 +182,18 @@ impl RelaySession {
     ///    parse full response via `parse_http_response()` and return `Done`.
     ///
     /// # Arguments
-    /// * `server_data` - ciphertext bytes from the TCP server.  An empty
-    ///   slice (`&[]`) signals that the server has closed the connection (EOF).
+    /// * `server_data` - ciphertext bytes from the TCP server.
+    /// * `tcp_eof` - `true` only when the CA has reached end-of-stream on the
+    ///   upstream TCP socket (its `read` returned 0). Must be `false` for
+    ///   empty `server_data` used to pump rustls without new ciphertext.
     ///
     /// # Returns
     /// - `Continue { tls_bytes_to_send }` — send these bytes to the server
     /// - `Streaming { plaintext, tls_bytes_to_send }` — decrypted SSE data
     /// - `Done { response, tls_bytes_to_send }` — complete response
     /// - `Error { code, message }` — unrecoverable TLS/HTTP error
-    pub fn process_relay(&mut self, server_data: &[u8]) -> RelayResult {
-        let is_eof = server_data.is_empty();
+    pub fn process_relay(&mut self, server_data: &[u8], tcp_eof: bool) -> RelayResult {
+        let is_eof = tcp_eof;
 
         // 1. Feed ALL server ciphertext to rustls.
         //    read_tls() may consume only one TLS record per call, so we loop
@@ -254,21 +265,48 @@ impl RelaySession {
         }
 
         // 4. Read any available decrypted application data into a local buffer.
-        //    We don't accumulate directly — streaming mode returns it immediately.
+        //    Streaming body (after headers) is queued in `streaming_plaintext_holdback`
+        //    and returned in <= MAX_STREAMING_PLAINTEXT_PER_ROUND slices so TEEC memref
+        //    stays within the CA buffer limit.
         let mut plaintext_chunk = Vec::new();
         if self.request_sent {
             let mut buf = [0u8; 16384];
-            loop {
-                match self.tls_conn.reader().read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => plaintext_chunk.extend_from_slice(&buf[..n]),
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(ref e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                    Err(e) => {
-                        return RelayResult::Error {
-                            code: 502,
-                            message: format!("TLS reader failed: {e}"),
-                        };
+            if self.is_streaming && self.headers_complete && self.headers_returned {
+                let start_len = self.streaming_plaintext_holdback.len();
+                loop {
+                    match self.tls_conn.reader().read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            self.streaming_plaintext_holdback.extend_from_slice(&buf[..n]);
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(ref e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                        Err(e) => {
+                            return RelayResult::Error {
+                                code: 502,
+                                message: format!("TLS reader failed: {e}"),
+                            };
+                        }
+                    }
+                    if self.streaming_plaintext_holdback.len() - start_len
+                        >= MAX_STREAMING_PLAINTEXT_PER_ROUND
+                    {
+                        break;
+                    }
+                }
+            } else {
+                loop {
+                    match self.tls_conn.reader().read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => plaintext_chunk.extend_from_slice(&buf[..n]),
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(ref e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                        Err(e) => {
+                            return RelayResult::Error {
+                                code: 502,
+                                message: format!("TLS reader failed: {e}"),
+                            };
+                        }
                     }
                 }
             }
@@ -291,8 +329,54 @@ impl RelaySession {
 
         // 7. STREAMING PATH: return decrypted plaintext progressively
         if self.is_streaming && self.headers_complete {
-            if is_eof && plaintext_chunk.is_empty() {
-                // Stream ended — return Done with empty response
+            if !self.headers_returned {
+                // First streaming response: send response_buf which contains
+                // HTTP headers + any initial body that arrived in the same
+                // TLS record.  plaintext_chunk was already consumed by
+                // accumulate_response() in step 5, so response_buf is
+                // the authoritative source — don't append plaintext_chunk.
+                self.headers_returned = true;
+                let rb_len = self.response_buf.len();
+                if rb_len <= MAX_STREAMING_PLAINTEXT_PER_ROUND {
+                    eprintln!(
+                        "relay: streaming started, sending {} bytes (headers + initial body)",
+                        rb_len
+                    );
+                    return RelayResult::Streaming {
+                        plaintext: self.response_buf.clone(),
+                        tls_bytes_to_send: tls_out,
+                    };
+                }
+                let first = self.response_buf[..MAX_STREAMING_PLAINTEXT_PER_ROUND].to_vec();
+                self.streaming_plaintext_holdback
+                    .extend_from_slice(&self.response_buf[MAX_STREAMING_PLAINTEXT_PER_ROUND..]);
+                eprintln!(
+                    "relay: streaming started, sending {} bytes (headers + initial body, {} bytes queued)",
+                    first.len(),
+                    self.streaming_plaintext_holdback.len()
+                );
+                return RelayResult::Streaming {
+                    plaintext: first,
+                    tls_bytes_to_send: tls_out,
+                };
+            }
+
+            // Body chunks: drain holdback in bounded slices for TEEC memref limits.
+            if !self.streaming_plaintext_holdback.is_empty() {
+                let take = std::cmp::min(
+                    MAX_STREAMING_PLAINTEXT_PER_ROUND,
+                    self.streaming_plaintext_holdback.len(),
+                );
+                let chunk = self.streaming_plaintext_holdback.drain(..take).collect::<Vec<u8>>();
+                return RelayResult::Streaming {
+                    plaintext: chunk,
+                    tls_bytes_to_send: tls_out,
+                };
+            }
+
+            // No queued body: TCP EOF means the stream is finished once rustls has
+            // nothing left to decrypt (empty holdback after reads above).
+            if is_eof {
                 eprintln!("relay: stream ended (EOF)");
                 return RelayResult::Done {
                     response: ProxyResponse {
@@ -304,30 +388,7 @@ impl RelaySession {
                 };
             }
 
-            if !self.headers_returned {
-                // First streaming response: send response_buf which contains
-                // HTTP headers + any initial body that arrived in the same
-                // TLS record.  plaintext_chunk was already consumed by
-                // accumulate_response() in step 5, so response_buf is
-                // the authoritative source — don't append plaintext_chunk.
-                self.headers_returned = true;
-                eprintln!("relay: streaming started, sending {} bytes (headers + initial body)", self.response_buf.len());
-                return RelayResult::Streaming {
-                    plaintext: self.response_buf.clone(),
-                    tls_bytes_to_send: tls_out,
-                };
-            }
-
-            // Subsequent rounds: plaintext_chunk is NEW data (not yet
-            // accumulated) — return it directly.
-            if !plaintext_chunk.is_empty() {
-                return RelayResult::Streaming {
-                    plaintext: plaintext_chunk,
-                    tls_bytes_to_send: tls_out,
-                };
-            }
-
-            // No plaintext this round — need more data from server
+            // Need more ciphertext from the CA / TCP
             return RelayResult::Continue {
                 tls_bytes_to_send: tls_out,
             };
@@ -491,7 +552,7 @@ mod tests {
 
             eprintln!("  test relay round {round}: server→ {n} bytes{}", if n == 0 { " (EOF)" } else { "" });
 
-            match session.process_relay(&read_buf[..n]) {
+            match session.process_relay(&read_buf[..n], n == 0) {
                 RelayResult::Continue { tls_bytes_to_send } => {
                     if !tls_bytes_to_send.is_empty() {
                         tcp.write_all(&tls_bytes_to_send)
