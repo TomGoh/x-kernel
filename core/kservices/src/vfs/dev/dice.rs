@@ -33,6 +33,17 @@ pub struct DiceNodeInfo<'a> {
 const DICE_COMPATIBLE: &str = "kylin,open-dice";
 const MAX_DICE_DATA_SIZE: usize = 0x1000; // 4KB
 
+/// Whether the DICE handover region is described in the device tree.
+///
+/// On AVF protected VMs the pvmfw writes the DICE chain into guest memory
+/// and adds a `/reserved-memory` node for it; without pvmfw (e.g. a
+/// `--protected-vm-without-firmware` run) that node is absent and
+/// `DiceNodeInfo::new()` would panic. Callers should gate `/dev/dice`
+/// construction on this check.
+pub fn available() -> bool {
+    dice_region().is_some()
+}
+
 impl DiceNodeInfo<'static> {
     pub fn new() -> Self {
         DiceNodeInfo {
