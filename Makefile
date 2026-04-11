@@ -32,6 +32,7 @@
 export RUSTC_BOOTSTRAP := 1
 export DWARF := y
 export DISK_IMG ?= $(PWD)/disk.img
+export BINDGEN_EXTRA_CLANG_ARGS="-I/usr/include/aarch64-linux-musl"
 XCONF = env RUSTFLAGS= CARGO_ENCODED_RUSTFLAGS= cargo run --manifest-path xtask/xconfig/Cargo.toml --bin xconf --
 
 V ?=
