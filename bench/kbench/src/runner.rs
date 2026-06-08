@@ -40,11 +40,13 @@ pub fn run_all() {
 /// (pKVM on/off, crosvm command line, pinning, memory size, kernel commit).
 fn print_meta() {
     kprintln!(
-        "BENCH-META platform={} arch={} cpu_num={} timer_freq_hz={}",
+        "BENCH-META platform={} arch={} cpu_num={} timer_freq_hz={} commit={} build_time={}",
         kbuild_config::PLATFORM,
         kbuild_config::ARCH,
         kbuild_config::CPU_NUM,
         time::freq(),
+        option_env!("KBUILD_GIT_COMMIT").unwrap_or("unknown"),
+        option_env!("KBUILD_BUILD_TIME").unwrap_or("unknown"),
     );
 }
 
@@ -87,9 +89,13 @@ fn run_one(b: &Benchmark) {
     let ctrl_ticks = measure(b.control, b.iters);
     (b.cleanup)();
 
-    let net = run_ticks.saturating_sub(ctrl_ticks);
-    let per_op_mticks = if b.iters > 0 {
-        net.saturating_mul(1000) / b.iters
+    // Signed delta on purpose: control can exceed run for ~0-cost operations
+    // (e.g. `idle`), and a saturating 0 would hide that measurement noise. Raw
+    // run/ctrl ticks are printed too, so off-box analysis can recompute freely.
+    let net_ticks: i64 = run_ticks as i64 - ctrl_ticks as i64;
+    let net_ns: i64 = ticks_to_ns_signed(net_ticks);
+    let per_op_mticks: i64 = if b.iters > 0 {
+        net_ticks * 1000 / b.iters as i64
     } else {
         0
     };
@@ -101,8 +107,18 @@ fn run_one(b: &Benchmark) {
         b.iters,
         run_ticks,
         ctrl_ticks,
-        net,
-        time::t2ns(net),
+        net_ticks,
+        net_ns,
         per_op_mticks,
     );
+}
+
+/// Convert a signed tick delta to nanoseconds, preserving sign (`khal::time::t2ns`
+/// only accepts unsigned ticks).
+fn ticks_to_ns_signed(ticks: i64) -> i64 {
+    if ticks >= 0 {
+        time::t2ns(ticks as u64) as i64
+    } else {
+        -(time::t2ns((-ticks) as u64) as i64)
+    }
 }
