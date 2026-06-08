@@ -32,7 +32,11 @@ vsock = ["net", "kdriver/vsock"]
 
 rtc = []
 # driver-dyn = ["kdriver/dyn"]
-crosvm = ["vsock", "kfs/crosvm", "ktask/crosvm", "timer_driver/crosvm"]
+# crosvm platform glue. vsock/net are intentionally NOT bundled here: builds that
+# want them (the normal kernel) enable KFEAT_NET/KFEAT_VSOCK explicitly, which is
+# what every crosvm defconfig already does. Keeping them out lets a minimal
+# (e.g. benchmark) crosvm build genuinely drop knet/vsock.
+crosvm = ["kfs/crosvm", "ktask/crosvm", "timer_driver/crosvm"]
 watchdog = ["dep:watchdog"]
 watchdog_hardlockup = ["watchdog/nmi"]
 pmu = ["khal/pmu"]

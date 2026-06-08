@@ -1,0 +1,18 @@
+[package]
+name = "kbench"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+keywords = ["benchmark", "hypervisor", "pkvm", "no-std"]
+description = "Minimal in-kernel micro-benchmark harness (HyperBench-style) for x-kernel."
+categories = ["os", "no-std"]
+
+[dependencies]
+khal.workspace = true
+karch.workspace = true
+klogger.workspace = true
+kbuild_config.workspace = true
+linkme.workspace = true

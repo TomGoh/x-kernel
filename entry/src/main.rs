@@ -32,10 +32,10 @@ fn unittest_crate_filter() -> Option<&'static str> {
     }
 }
 
-#[cfg(not(feature = "unittest"))]
+#[cfg(all(not(feature = "unittest"), not(feature = "bench")))]
 mod entry;
 
-#[cfg(not(feature = "unittest"))]
+#[cfg(all(not(feature = "unittest"), not(feature = "bench")))]
 pub const CMDLINE: &[&str] = &["/bin/sh", "-c", include_str!("init.sh")];
 
 fn print_boot_info() {
@@ -79,7 +79,7 @@ fn print_boot_info() {
     );
 }
 
-#[cfg(not(feature = "unittest"))]
+#[cfg(all(not(feature = "unittest"), not(feature = "bench")))]
 #[unsafe(no_mangle)]
 fn main() {
     use alloc::{borrow::ToOwned, vec::Vec};
@@ -113,7 +113,19 @@ fn main() {
     khal::power::shutdown();
 }
 
-#[cfg(feature = "unittest")]
+/// Benchmark mode: skip the init process, filesystem, and services entirely and
+/// run the in-kernel micro-benchmark harness, then power off. Selected via
+/// `make BENCH=y` (the `bench` feature); see `bench/kbench`.
+#[cfg(feature = "bench")]
+#[unsafe(no_mangle)]
+fn main() {
+    print_boot_info();
+    kbench::runner::run_all();
+    info!("Benchmarks finished, powering off...");
+    khal::power::shutdown();
+}
+
+#[cfg(all(feature = "unittest", not(feature = "bench")))]
 #[unsafe(no_mangle)]
 fn main() {
     use alloc::{sync::Arc, vec::Vec};

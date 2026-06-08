@@ -55,6 +55,9 @@ kcred = { path = "process/kcred" }
 kruntime = { path = "core/kruntime" }
 klazy = { path = "util/klazy" }
 
+# Internal: benchmark harness
+kbench = { path = "bench/kbench" }
+
 # Internal: tracing and debugging
 ktracing = { path = "core/ktracing" }
 kbpf = { path = "core/kbpf" }

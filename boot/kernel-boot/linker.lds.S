@@ -139,6 +139,8 @@ SECTIONS {
     linkm2_PRIMARY_KERNEL_ENTRY : { KEEP(*(linkm2_PRIMARY_KERNEL_ENTRY)) }
     linkme_SECOND_KERNEL_ENTRY : { KEEP(*(linkme_SECOND_KERNEL_ENTRY)) }
     linkm2_SECOND_KERNEL_ENTRY : { KEEP(*(linkm2_SECOND_KERNEL_ENTRY)) }
+    linkme_BENCHMARKS : { KEEP(*(linkme_BENCHMARKS)) }
+    linkm2_BENCHMARKS : { KEEP(*(linkm2_BENCHMARKS)) }
     scope_local : { KEEP(*(scope_local)) }
 
     /* Unittest section */

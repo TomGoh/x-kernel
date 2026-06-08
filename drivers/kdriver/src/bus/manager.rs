@@ -131,8 +131,12 @@ pub fn default_bus_manager() -> BusManager {
     // platform devices (console, pci-host, ramdisk, AHCI, etc.).
     manager.register(Box::new(super::platform_backend::PlatformBackend::new()));
 
-    // PCI remains registered on all builds; the backend no-ops when no PCI host
-    // is described by firmware or platform config.
+    // PCI enumeration is only registered when a PCI-capable driver is built
+    // (currently virtio-pci is the only live consumer). Otherwise, enumerating a
+    // firmware-described PCI host whose ECAM the VMM does not back — as in a
+    // minimal crosvm VM with no PCI devices — faults the vCPU. Builds that need
+    // non-virtio PCI later should introduce a dedicated `pci` feature.
+    #[cfg(feature = "virtio")]
     manager.register(Box::new(super::pci_backend::PciBackend::auto()));
 
     manager

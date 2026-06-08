@@ -9,6 +9,9 @@ homepage.workspace = true
 
 [features]
 unittest = ["dep:unittest"]
+# Swap the kernel `main()` for the in-kernel benchmark harness (kbench).
+# Enabled as an app feature via `make BENCH=y` (see scripts/make/bench.mk).
+bench = ["dep:kbench"]
 dma-trace = ["kfeat/dma-trace"]
 
 [dependencies]
@@ -36,6 +39,7 @@ kbuild_config.workspace = true
 indoc = "2"
 backtrace.workspace = true
 unittest = { workspace = true, optional = true }
+kbench = { workspace = true, optional = true }
 
 [package.metadata.vendor-filter]
 platforms = ["riscv64gc-unknown-none-elf", "loongarch64-unknown-none-softfloat"]
