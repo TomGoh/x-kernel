@@ -10,6 +10,8 @@ const ARM_SMCCC_VENDOR_HYP_KVM_MEM_UNSHARE_FUNC_ID: u32 =
     ((1) << 31) | ((1) << 30) | (((6) & 0x3F) << 24) | ((4) & 0xFFFF);
 const ARM_SMCCC_VENDOR_HYP_KVM_MMIO_GUARD_INFO_FUNC_ID: u32 =
     ((1) << 31) | ((1) << 30) | (((6) & 0x3F) << 24) | ((5) & 0xFFFF);
+const ARM_SMCCC_VENDOR_HYP_KVM_MMIO_GUARD_ENROLL_FUNC_ID: u32 =
+    ((1) << 31) | ((1) << 30) | (((6) & 0x3F) << 24) | ((6) & 0xFFFF);
 const ARM_SMCCC_VENDOR_HYP_KVM_MEM_SHARE_FUNC_ID: u32 =
     ((1) << 31) | ((1) << 30) | (((6) & 0x3F) << 24) | ((3) & 0xFFFF);
 /// Invoke a PSCI HVC call and return raw results.
@@ -27,12 +29,35 @@ pub fn psci_hvc_call(func: u32, arg0: usize, arg1: usize, arg2: usize) -> (usize
     }
     (ret0, ret1)
 }
-/// Query and cache the KVM MMIO guard granule size.
+/// Probe the KVM MMIO guard interface, enroll the VM, and pre-map the boot
+/// console so that early `bootln!` output keeps working after enrollment.
+///
+/// Under pKVM (`--protected-vm-with-firmware` or `--protected-vm-without-firmware`)
+/// the vendor-hyp `MMIO_GUARD_INFO` returns the page-size granule and a
+/// range-support bit, after which `MMIO_GUARD_ENROLL` flips the VM into
+/// guard-required mode — every subsequent guest MMIO access traps unless the
+/// page has been mapped via `MMIO_RGUARD_MAP`. Pvmfw enrolls the VM itself,
+/// but `--protected-vm-without-firmware` boots the kernel directly, so the
+/// kernel has to do it. The boot console MMIO page must be mapped before the
+/// next `bootln!` or the next print silently traps.
+///
+/// Under stock KVM (`crosvm run` with no `--protected-vm*` flag), the vendor-hyp
+/// range is unregistered and `INFO` returns NOT_SUPPORTED; GUARD_GRANULE stays
+/// unset and downstream MMIO/DMA hooks fall through to the plain stage-2 path.
 pub fn kvm_guard_granule_init() {
     let (guard_granule, guard_has_range) =
         psci_hvc_call(ARM_SMCCC_VENDOR_HYP_KVM_MMIO_GUARD_INFO_FUNC_ID, 0, 0, 0);
-    assert_eq!(guard_has_range, 0x1);
+    if guard_has_range != 0x1 || guard_granule == 0 {
+        return;
+    }
+    let (enroll_result, _) =
+        psci_hvc_call(ARM_SMCCC_VENDOR_HYP_KVM_MMIO_GUARD_ENROLL_FUNC_ID, 0, 0, 0);
+    if enroll_result != 0 {
+        return;
+    }
     GUARD_GRANULE.call_once(|| guard_granule);
+    let console_page = kbuild_config::BOOT_CONSOLE_ADDR & !(guard_granule - 1);
+    do_xmap_granules(console_page, guard_granule);
 }
 fn __invoke_mmioguard(phys_addr: usize, _nr_granules: usize, map: bool) -> usize {
     let func_id: u32 = if map {
@@ -72,12 +97,16 @@ struct MmioPlatformImpl;
 #[impl_dev_interface]
 impl PlatformDmaIf for DmaPlatformImpl {
     fn prepare(paddr: usize, size: usize) -> kerrno::KResult {
-        dma_share_pages(paddr, size);
+        if GUARD_GRANULE.get().is_some() {
+            dma_share_pages(paddr, size);
+        }
         Ok(())
     }
 
     fn release(paddr: usize, size: usize) -> kerrno::KResult {
-        dma_unshare_pages(paddr, size);
+        if GUARD_GRANULE.get().is_some() {
+            dma_unshare_pages(paddr, size);
+        }
         Ok(())
     }
 }
@@ -85,7 +114,9 @@ impl PlatformDmaIf for DmaPlatformImpl {
 #[impl_dev_interface]
 impl PlatformMmioIf for MmioPlatformImpl {
     fn prepare(paddr: usize, size: usize) -> kerrno::KResult {
-        do_xmap_granules(paddr, size);
+        if GUARD_GRANULE.get().is_some() {
+            do_xmap_granules(paddr, size);
+        }
         Ok(())
     }
 }
